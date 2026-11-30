@@ -5,7 +5,7 @@ module;
 #include <span>
 #include <system_error>
 #include <cstdlib>
-#include <iostream>
+#include <sstream>
 
 #ifdef _WIN32
   #include <winsock2.h>
@@ -88,9 +88,12 @@ ssize_t AsyncUdpSocket::low_level_read(char* data, std::size_t n, std::error_cod
         } else {
             ec = std::error_code(errno, std::system_category());
         }
-        if (std::getenv("NET_IO_DEBUG")) {
-            std::cout << "[UDP DEBUG] recvfrom(fd=" << fd_ << ") returned " << ret
-                      << ", errno=" << errno << "\n";
+        const auto level = ec == std::errc::operation_would_block
+            ? IoLogLevel::trace : IoLogLevel::error;
+        if (loop_->diagnostics_enabled(level)) {
+            std::ostringstream oss;
+            oss << "[AsyncUdpSocket] recvfrom fd=" << fd_ << " error=" << ec.value();
+            loop_->log(level, oss.str());
         }
         return -1;
     }

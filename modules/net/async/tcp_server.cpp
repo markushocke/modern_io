@@ -64,10 +64,10 @@ std::expected<void, std::error_code> AsyncTcpServer::start(const TcpEndpoint& ep
         return std::unexpected(ec);
     }
     listening_ = true;
-    if (loop_->is_debug_enabled()) {
+    if (loop_->diagnostics_enabled(IoLogLevel::debug)) {
         std::ostringstream oss;
-        oss << "[AsyncTcpServer] start this=" << this << " fd=" << fd_ << " listening=" << listening_;
-        EventLoop::debug_log(oss.str());
+        oss << "[AsyncTcpServer] start fd=" << fd_;
+        loop_->log(IoLogLevel::debug, oss.str());
     }
     return {};
 }
@@ -89,21 +89,21 @@ IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcp
 IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcpServer::accept(
     modern::scheduler completion_scheduler,
     std::stop_token token) {
-    if (loop_->is_debug_enabled()) {
+    if (loop_->diagnostics_enabled(IoLogLevel::trace)) {
         std::ostringstream oss;
         oss << "[AsyncTcpServer] accept call this=" << this << " fd=" << fd_ << " listening=" << listening_;
-        EventLoop::debug_log(oss.str());
+        loop_->log(IoLogLevel::trace, oss.str());
     }
 
-    if (loop_->is_debug_enabled()) {
+    if (loop_->diagnostics_enabled(IoLogLevel::trace)) {
         std::ostringstream oss;
         oss << "[AsyncTcpServer] accept enter fd=" << fd_ << " listening=" << listening_;
-        EventLoop::debug_log(oss.str());
+        loop_->log(IoLogLevel::trace, oss.str());
     }
 
     if (!listening_ || fd_ == invalid_socket) {
-        if (loop_->is_debug_enabled()) {
-            EventLoop::debug_log("[AsyncTcpServer] accept early bad_file_descriptor");
+        if (loop_->diagnostics_enabled(IoLogLevel::trace)) {
+            loop_->log(IoLogLevel::trace, "[AsyncTcpServer] accept early bad_file_descriptor");
         }
         co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
     }
@@ -143,6 +143,11 @@ IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcp
             socket->set_peer_endpoint(TcpEndpoint{
                 host.data(), static_cast<std::uint16_t>(std::stoul(service.data()))});
         }
+            if (loop_->diagnostics_enabled(IoLogLevel::debug)) {
+                std::ostringstream oss;
+                oss << "[AsyncTcpServer] accepted fd=" << client;
+                loop_->log(IoLogLevel::debug, oss.str());
+            }
             co_return socket;
         }
 
@@ -151,8 +156,14 @@ IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcp
 #else
         const bool would_block = accept_error == EAGAIN || accept_error == EWOULDBLOCK;
 #endif
-        if (!would_block)
+        if (!would_block) {
+            if (loop_->diagnostics_enabled(IoLogLevel::error)) {
+                std::ostringstream oss;
+                oss << "[AsyncTcpServer] accept failed error=" << accept_error;
+                loop_->log(IoLogLevel::error, oss.str());
+            }
             co_return std::unexpected(std::error_code(accept_error, std::system_category()));
+        }
 
         auto ready = co_await wait_io(
             *loop_, fd_, IOEvent::Read, completion_scheduler, token);

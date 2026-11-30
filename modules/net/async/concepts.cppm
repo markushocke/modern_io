@@ -12,6 +12,8 @@ module;
 #include <coroutine>
 #include <atomic>
 #include <stop_token>
+#include <functional>
+#include <string_view>
 #endif
 
 export module net_io.async_concepts;
@@ -28,6 +30,8 @@ import <span>;
 import <expected>;
 import <system_error>;
 import <coroutine>;
+import <functional>;
+import <string_view>;
 #endif
 
 namespace net_io_concepts
@@ -224,13 +228,29 @@ export namespace modern::net
       std::shared_ptr<IoOperationState> operation_state{};
   };
 
+    // A dependency-free diagnostics boundary. Applications can adapt their
+    // own logger without introducing a modern_io -> modern_log dependency.
+    enum class IoLogLevel : std::uint8_t { trace, debug, info, warn, error, fatal };
+
+    struct IoDiagnostics {
+        IoLogLevel minimum_level{IoLogLevel::warn};
+        // Called synchronously on producer threads, possibly under reactor locks.
+        // Must be thread-safe, non-blocking and must not re-enter this reactor.
+        // The message view is valid only for the duration of this call.
+        std::function<void(IoLogLevel, std::string_view)> write{};
+    };
+
     class EventReactor {
     public:
       virtual ~EventReactor() = default;
       [[nodiscard]] virtual IoRegistrationToken register_io(const IoRegistration& registration) = 0;
       virtual void deregister(IoRegistrationToken token) = 0;
       virtual void deregister(int fd) = 0;
-      [[nodiscard]] virtual bool is_debug_enabled() const noexcept { return false; }
+      [[nodiscard]] virtual bool diagnostics_enabled(IoLogLevel) const noexcept { return false; }
+      virtual void log(IoLogLevel, std::string_view) const noexcept {}
+      [[nodiscard]] virtual bool is_debug_enabled() const noexcept {
+          return diagnostics_enabled(IoLogLevel::debug);
+      }
     };
 
     template<typename T>
@@ -285,6 +305,8 @@ export namespace net_io {
 
 using NativeIoHandleType = modern::net::NativeIoHandleType;
 using modern::net::EventReactor;
+using modern::net::IoLogLevel;
+using modern::net::IoDiagnostics;
 using modern::net::has_event;
 using modern::net::IOEvent;
 using modern::net::IoRegistration;

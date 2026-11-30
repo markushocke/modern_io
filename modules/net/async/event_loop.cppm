@@ -96,6 +96,12 @@ public:
     [[nodiscard]] bool is_debug_enabled() const noexcept override;
 
     EventLoop();
+    explicit EventLoop(IoDiagnostics diagnostics);
+
+    // Setup only: call before sharing/starting the reactor. Not a runtime setter.
+    void set_diagnostics(IoDiagnostics diagnostics);
+    [[nodiscard]] bool diagnostics_enabled(IoLogLevel level) const noexcept override;
+    void log(IoLogLevel level, std::string_view message) const noexcept override;
 
     ~EventLoop();
 
@@ -122,6 +128,7 @@ private:
     void update_epoll_locked(int fd, uint32_t add_flags, std::unique_lock<std::mutex>& lk);
 
 private:
+    IoDiagnostics diagnostics_{};
     std::mutex mtx_;
     std::unordered_map<int, FdWaiters> waiters_;
     std::atomic<bool> running_{false};

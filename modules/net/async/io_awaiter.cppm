@@ -7,6 +7,7 @@ module;
 #include <type_traits>
 #include <memory>
 #include <functional>
+#include <sstream>
 
 export module net_io.generic_awaiter;
 
@@ -49,8 +50,10 @@ public:
     bool await_suspend(std::coroutine_handle<> h) {
         auto owner = self_.lock();
         if (runtime_debug_enabled()) {
-            fprintf(stderr, "[GenericAwaiterImpl] await_suspend entry fd=%d this=%p self_ptr=%p\n",
-                    fd_, (void*)this, owner.get());
+            std::ostringstream oss;
+            oss << "[GenericAwaiterImpl] await_suspend entry fd=" << fd_
+                << " this=" << this << " self_ptr=" << owner.get();
+            runtime_debug_log(oss.str());
         }
 
         if (fd_ < 0) {

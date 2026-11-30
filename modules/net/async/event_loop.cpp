@@ -103,15 +103,28 @@ void EventLoop::wake() {
 }
 
 bool EventLoop::debug_enabled() noexcept {
-    static bool value = (std::getenv("NET_IO_DEBUG") != nullptr);
-    return value;
+    return instance().diagnostics_enabled(IoLogLevel::trace);
 }
 
 void EventLoop::debug_log(const std::string& message) {
-    static std::mutex log_mtx;
-    std::lock_guard<std::mutex> lock(log_mtx);
-    std::cerr << message << std::endl;
-    std::cerr.flush();
+    instance().log(IoLogLevel::trace, message);
+}
+
+void EventLoop::set_diagnostics(IoDiagnostics diagnostics) {
+    diagnostics_ = std::move(diagnostics);
+}
+
+bool EventLoop::diagnostics_enabled(IoLogLevel level) const noexcept {
+    return static_cast<bool>(diagnostics_.write) && level >= diagnostics_.minimum_level;
+}
+
+void EventLoop::log(IoLogLevel level, std::string_view message) const noexcept {
+    if (!diagnostics_enabled(level)) return;
+    try {
+        diagnostics_.write(level, message);
+    } catch (...) {
+        // Diagnostic sinks must not interfere with I/O completion.
+    }
 }
 
 IoRegistrationToken EventLoop::register_read(
@@ -330,10 +343,12 @@ void EventLoop::deregister(int fd) {
 }
 
 bool EventLoop::is_debug_enabled() const noexcept {
-    return debug_enabled();
+    return diagnostics_enabled(IoLogLevel::debug);
 }
 
-EventLoop::EventLoop() {
+EventLoop::EventLoop() : EventLoop(IoDiagnostics{}) {}
+
+EventLoop::EventLoop(IoDiagnostics diagnostics) : diagnostics_(std::move(diagnostics)) {
 #ifndef _WIN32
     epoll_fd_ = ::epoll_create1(0);
     if (epoll_fd_ < 0) {
@@ -367,29 +382,34 @@ void EventLoop::run() {
     std::vector<epoll_event> events(max_events);
 
     while (running_) {
-        if (debug_enabled()) {
+        if (diagnostics_enabled(IoLogLevel::trace)) {
             std::ostringstream oss;
             oss << "[EventLoop] epoll_wait entering...";
-            debug_log(oss.str());
+            log(IoLogLevel::trace, oss.str());
         }
 
         auto start = std::chrono::steady_clock::now();
         int n = ::epoll_wait(epoll_fd_, events.data(), max_events, 1000);
+        const int poll_error = n < 0 ? errno : 0;
         auto end = std::chrono::steady_clock::now();
 
-        if (debug_enabled()) {
+        if (diagnostics_enabled(IoLogLevel::trace)) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
             std::ostringstream oss;
-            oss << "[EventLoop] epoll_wait returned=" << n << " elapsed_ms=" << ms << " errno=" << errno;
-            debug_log(oss.str());
+            oss << "[EventLoop] epoll_wait returned=" << n << " elapsed_ms=" << ms << " errno=" << poll_error;
+            log(IoLogLevel::trace, oss.str());
         }
 
         if (n < 0) {
-            if (errno == EINTR) {
+            if (poll_error == EINTR) {
                 drain_wake_fd();
                 continue;
             }
-            ::perror("epoll_wait");
+            if (diagnostics_enabled(IoLogLevel::error)) {
+                std::ostringstream oss;
+                oss << "[EventLoop] epoll_wait failed errno=" << poll_error;
+                log(IoLogLevel::error, oss.str());
+            }
             break;
         }
 
@@ -445,7 +465,7 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             return;
         }
         auto& waiters = it->second;
-        if (debug_enabled()) {
+        if (diagnostics_enabled(IoLogLevel::trace)) {
             std::ostringstream oss;
             oss << "[EventLoop] dispatch_fd fd=" << fd << " events=" << revents << " readers=" << waiters.readers.size() << " writers=" << waiters.writers.size();
             oss << " reader_handles=[";
@@ -453,17 +473,17 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             oss << "] writer_handles=[";
             for (auto& writer : waiters.writers) oss << writer.handle.address() << ",";
             oss << "]";
-            debug_log(oss.str());
+            log(IoLogLevel::trace, oss.str());
         }
 #ifndef _WIN32
         if (revents & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
             for (auto reader = waiters.readers.begin(); reader != waiters.readers.end(); ++reader) {
                 auto& handle = reader->handle;
                 auto& owner = reader->owner;
-                if (debug_enabled()) {
+                if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] dispatch_fd: reader owner_ptr=" << owner.get() << " handle=" << handle.address();
-                    debug_log(oss.str());
+                    log(IoLogLevel::trace, oss.str());
                 }
                 to_resume.push_back(std::move(*reader));
                 waiters.readers.erase(reader);
@@ -474,10 +494,10 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             for (auto& writer : waiters.writers) {
                 auto& handle = writer.handle;
                 auto& owner = writer.owner;
-                if (debug_enabled()) {
+                if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] dispatch_fd: writer owner_ptr=" << owner.get() << " handle=" << handle.address();
-                    debug_log(oss.str());
+                    log(IoLogLevel::trace, oss.str());
                 }
                 to_resume.push_back(std::move(writer));
             }
@@ -523,10 +543,10 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
     for (auto& waiter : to_resume) {
         const void* address = waiter.handle.address();
         if (seen.find(address) != seen.end()) {
-            if (debug_enabled()) {
+            if (diagnostics_enabled(IoLogLevel::trace)) {
                 std::ostringstream oss;
                 oss << "[EventLoop] duplicate to_resume skipped handle=" << address;
-                debug_log(oss.str());
+                log(IoLogLevel::trace, oss.str());
             }
             continue;
         }
@@ -535,12 +555,12 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
     }
     to_resume.swap(filtered);
 
-    if (debug_enabled()) {
+    if (diagnostics_enabled(IoLogLevel::trace)) {
         std::ostringstream oss;
         oss << "[EventLoop] about to resume " << to_resume.size() << " handles for fd=" << fd << " handles=[";
         for (auto& waiter : to_resume) oss << waiter.handle.address() << ",";
         oss << "]";
-        debug_log(oss.str());
+        log(IoLogLevel::trace, oss.str());
     }
 
     for (auto& waiter : to_resume) {
@@ -552,10 +572,10 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
         } catch (...) {
             done = false;
         }
-        if (debug_enabled()) {
+        if (diagnostics_enabled(IoLogLevel::trace)) {
             std::ostringstream oss;
             oss << "[EventLoop] resume-candidate handle=" << address << " done=" << done;
-            debug_log(oss.str());
+            log(IoLogLevel::trace, oss.str());
         }
         if (handle && !done)
             resume_waiter(std::move(waiter), IoCompletion::ready);
@@ -567,7 +587,7 @@ void EventLoop::finish_all() {
     {
         std::scoped_lock lock(mtx_);
         for (auto& [fd, waiters] : waiters_) {
-            if (debug_enabled()) {
+            if (diagnostics_enabled(IoLogLevel::trace)) {
                 std::ostringstream oss;
                 oss << "[EventLoop] finish_all fd=" << fd << " readers=" << waiters.readers.size() << " writers=" << waiters.writers.size();
                 oss << " reader_handles=[";
@@ -575,15 +595,15 @@ void EventLoop::finish_all() {
                 oss << "] writer_handles=[";
                 for (auto& writer : waiters.writers) oss << writer.handle.address() << ",";
                 oss << "]";
-                debug_log(oss.str());
+                log(IoLogLevel::trace, oss.str());
             }
             for (auto& reader : waiters.readers) {
                 auto& handle = reader.handle;
                 auto& owner = reader.owner;
-                if (debug_enabled()) {
+                if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] finish_all reader handle=" << handle.address() << " owner_ptr=" << owner.get();
-                    debug_log(oss.str());
+                    log(IoLogLevel::trace, oss.str());
                 }
                 if (handle && !handle.done()) {
                     all.push_back(std::move(reader));
@@ -592,10 +612,10 @@ void EventLoop::finish_all() {
             for (auto& writer : waiters.writers) {
                 auto& handle = writer.handle;
                 auto& owner = writer.owner;
-                if (debug_enabled()) {
+                if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] finish_all writer handle=" << handle.address() << " owner_ptr=" << owner.get();
-                    debug_log(oss.str());
+                    log(IoLogLevel::trace, oss.str());
                 }
                 if (handle && !handle.done()) {
                     all.push_back(std::move(writer));
@@ -655,7 +675,7 @@ EventReactor& default_event_reactor() {
 }
 
 bool runtime_debug_enabled() {
-    return default_event_reactor().is_debug_enabled();
+    return default_event_reactor().diagnostics_enabled(IoLogLevel::trace);
 }
 
 void runtime_debug_log(const std::string& message) {

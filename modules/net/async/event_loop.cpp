@@ -39,14 +39,18 @@ namespace {
 void resume_waiter(FdWaiters::waiter waiter, IoCompletion completion) noexcept {
     if (waiter.operation_state && !waiter.operation_state->complete(completion))
         return;
+    // Preserve the scheduler before moving the waiter's ownership tokens.
+    const auto scheduler = waiter.completion_scheduler;
     auto resume = [waiter = std::move(waiter)]() mutable noexcept {
         if (waiter.handle && !waiter.handle.done()) {
             try { waiter.handle.resume(); } catch (...) {}
         }
     };
-    if (waiter.completion_scheduler.valid()) {
+    if (scheduler.valid()) {
         try {
-            waiter.completion_scheduler.execute(std::move(resume));
+            // Keep an owning copy for inline fallback if submission fails.
+            // A rejected submission must not execute the queued action.
+            scheduler.execute(resume);
             return;
         } catch (...) {}
     }

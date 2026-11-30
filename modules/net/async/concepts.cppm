@@ -234,8 +234,8 @@ export namespace modern::net
 
     struct IoDiagnostics {
         IoLogLevel minimum_level{IoLogLevel::warn};
-        // Called synchronously on producer threads, possibly under reactor locks.
-        // Must be thread-safe, non-blocking and must not re-enter this reactor.
+        // Called synchronously on producer threads.
+        // Must be thread-safe, keep work bounded and not re-enter this reactor.
         // The message view is valid only for the duration of this call.
         std::function<void(IoLogLevel, std::string_view)> write{};
     };

@@ -8,6 +8,9 @@ import modern.net.adapters;
 
 #include <coroutine>
 #include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 TEST(CanonicalImportsTest, CanonicalUmbrellasExposeExistingSurface) {
   auto make_task = []() -> modern::net::Task<int> {
@@ -71,4 +74,36 @@ TEST(CanonicalImportsTest, CanonicalUmbrellasExposeExistingSurface) {
   EXPECT_EQ(server.native_handle(), modern::net::invalid_socket);
   EXPECT_TRUE(modern::net::has_event(read_write, modern::net::IOEvent::Read));
   EXPECT_NE(compat_loop, injected_reactor);
+}
+TEST(CanonicalImportsTest, ReactorDiagnosticsAreOptionalAndLevelFiltered) {
+  using modern::net::IoLogLevel;
+  using modern::net::IoDiagnostics;
+
+  std::vector<std::pair<IoLogLevel, std::string>> records;
+  modern::net::EventLoop quiet;
+  EXPECT_FALSE(quiet.diagnostics_enabled(IoLogLevel::fatal));
+
+  modern::net::EventLoop configured(IoDiagnostics{
+      .minimum_level = IoLogLevel::debug,
+      .write = [&](IoLogLevel severity, std::string_view message) {
+        records.emplace_back(severity, message);
+      }});
+  modern::net::EventReactor& reactor = configured;
+  EXPECT_FALSE(reactor.diagnostics_enabled(IoLogLevel::trace));
+  EXPECT_TRUE(reactor.diagnostics_enabled(IoLogLevel::debug));
+  reactor.log(IoLogLevel::trace, "filtered");
+  reactor.log(IoLogLevel::debug, "connected");
+  reactor.log(IoLogLevel::error, "failure");
+  ASSERT_EQ(records.size(), 2u);
+  EXPECT_EQ(records[0].first, IoLogLevel::debug);
+  EXPECT_EQ(records[0].second, "connected");
+  EXPECT_EQ(records[1].first, IoLogLevel::error);
+
+  configured.set_diagnostics(IoDiagnostics{
+      .minimum_level = IoLogLevel::trace,
+      .write = [](IoLogLevel, std::string_view) {
+        throw std::runtime_error("diagnostics sink failure");
+      }});
+  EXPECT_TRUE(configured.diagnostics_enabled(IoLogLevel::trace));
+  EXPECT_NO_THROW(configured.log(IoLogLevel::trace, "sink may throw"));
 }

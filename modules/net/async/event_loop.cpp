@@ -12,6 +12,7 @@ module;
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <string>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -458,6 +459,7 @@ void EventLoop::drain_wake_fd() {
 
 void EventLoop::dispatch_fd(int fd, uint32_t revents) {
     std::vector<FdWaiters::waiter> to_resume;
+    std::vector<std::string> trace_messages;
     {
         std::scoped_lock lock(mtx_);
         auto it = waiters_.find(fd);
@@ -473,7 +475,7 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             oss << "] writer_handles=[";
             for (auto& writer : waiters.writers) oss << writer.handle.address() << ",";
             oss << "]";
-            log(IoLogLevel::trace, oss.str());
+            trace_messages.push_back(oss.str());
         }
 #ifndef _WIN32
         if (revents & (EPOLLIN | EPOLLHUP | EPOLLERR)) {
@@ -483,7 +485,7 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
                 if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] dispatch_fd: reader owner_ptr=" << owner.get() << " handle=" << handle.address();
-                    log(IoLogLevel::trace, oss.str());
+                    trace_messages.push_back(oss.str());
                 }
                 to_resume.push_back(std::move(*reader));
                 waiters.readers.erase(reader);
@@ -497,7 +499,7 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
                 if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] dispatch_fd: writer owner_ptr=" << owner.get() << " handle=" << handle.address();
-                    log(IoLogLevel::trace, oss.str());
+                    trace_messages.push_back(oss.str());
                 }
                 to_resume.push_back(std::move(writer));
             }
@@ -537,6 +539,10 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
         waiters_.erase(it);
 #endif
     }
+
+    // Never call a user-provided sink while holding the waiter mutex.
+    for (const auto& message : trace_messages)
+        log(IoLogLevel::trace, message);
 
     std::unordered_set<const void*> seen;
     std::vector<FdWaiters::waiter> filtered;
@@ -584,6 +590,7 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
 
 void EventLoop::finish_all() {
     std::vector<FdWaiters::waiter> all;
+    std::vector<std::string> trace_messages;
     {
         std::scoped_lock lock(mtx_);
         for (auto& [fd, waiters] : waiters_) {
@@ -595,7 +602,7 @@ void EventLoop::finish_all() {
                 oss << "] writer_handles=[";
                 for (auto& writer : waiters.writers) oss << writer.handle.address() << ",";
                 oss << "]";
-                log(IoLogLevel::trace, oss.str());
+                trace_messages.push_back(oss.str());
             }
             for (auto& reader : waiters.readers) {
                 auto& handle = reader.handle;
@@ -603,7 +610,7 @@ void EventLoop::finish_all() {
                 if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] finish_all reader handle=" << handle.address() << " owner_ptr=" << owner.get();
-                    log(IoLogLevel::trace, oss.str());
+                    trace_messages.push_back(oss.str());
                 }
                 if (handle && !handle.done()) {
                     all.push_back(std::move(reader));
@@ -615,7 +622,7 @@ void EventLoop::finish_all() {
                 if (diagnostics_enabled(IoLogLevel::trace)) {
                     std::ostringstream oss;
                     oss << "[EventLoop] finish_all writer handle=" << handle.address() << " owner_ptr=" << owner.get();
-                    log(IoLogLevel::trace, oss.str());
+                    trace_messages.push_back(oss.str());
                 }
                 if (handle && !handle.done()) {
                     all.push_back(std::move(writer));
@@ -624,6 +631,10 @@ void EventLoop::finish_all() {
         }
         waiters_.clear();
     }
+    // Never call a user-provided sink while holding the waiter mutex.
+    for (const auto& message : trace_messages)
+        log(IoLogLevel::trace, message);
+
     for (auto& waiter : all)
         resume_waiter(std::move(waiter), IoCompletion::reactor_shutdown);
 }

@@ -279,6 +279,33 @@ Async UDP follows the same pattern via `AsyncUdpSocket` + `AsyncUdpStreamAdapter
 
 ---
 
+### Reactor diagnostics
+
+Network diagnostics are silent by default. Inject a callback and a minimum
+severity into an explicitly owned reactor:
+
+```cpp
+import modern.net.async;
+
+modern::net::EventLoop loop(modern::net::IoDiagnostics{
+    .minimum_level = modern::net::IoLogLevel::debug,
+    .write = [](modern::net::IoLogLevel severity, std::string_view message) {
+        // Forward to the application's logger.
+    }
+});
+```
+
+Polling, coroutine and waiter details use `trace`; connection lifecycle uses
+`debug`; terminal I/O failures use `error`. Callbacks run synchronously on
+producer threads, must be thread-safe, and must not re-enter or block on the
+reactor. Use `set_diagnostics` only during setup, before sharing or starting
+the reactor, including for the legacy default reactor. The message view is
+borrowed for the duration of the callback. Callback exceptions are contained.
+
+The old `NET_IO_DEBUG` environment-variable switch has been removed from the
+library; the application owns logging configuration. No dependency on a
+specific logging library is introduced.
+
 ## Error Handling
 
 Sync APIs throw domain exceptions. Async APIs return `std::expected<T, std::error_code>`.

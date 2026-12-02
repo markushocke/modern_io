@@ -416,4 +416,19 @@ TEST(AsyncTcpTest, StopClearsPendingAcceptRegistration) {
     EXPECT_TRUE(reused_fd) << "expected the OS to reuse the closed listening fd during regression test";
     loop.stop();
 }
+
+TEST(AsyncTcpTest, AcceptBeforeStartRejectsWithBadFileDescriptor) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    modern::net::AsyncTcpServer server;
+    auto task = server.accept();
+    ASSERT_TRUE(task.ready());
+    auto result = task.get();
+    ASSERT_FALSE((bool)result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+
+    loop.stop();
+}
 #endif

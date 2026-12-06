@@ -404,6 +404,16 @@ install(
   FILE_SET cxx_modules DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${MODERN_IO_PACKAGE_NAME}"
 )
 
+# Global-module-fragment header shared by the net_io.async_tcp_socket /
+# net_io.async_tcp_server interface units. Install it next to the .cppm
+# files so the quoted include in an installed module resolves (the file-set
+# install preserves the modules/net/async relative layout).
+install(
+  FILES
+    "${CMAKE_CURRENT_SOURCE_DIR}/modules/net/async/tcp_descriptor_state.h"
+  DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/${MODERN_IO_PACKAGE_NAME}/modules/net/async"
+)
+
 if(TARGET modern_runtime)
   modern_io_prepare_runtime_target(${MODERN_RUNTIME_TARGET})
 endif()

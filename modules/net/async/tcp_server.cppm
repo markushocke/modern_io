@@ -24,6 +24,8 @@ module;
   #include <errno.h>
 #endif
 
+#include "tcp_descriptor_state.h"
+
 export module net_io.async_tcp_server;
 
 import modern_io.connection_arena;
@@ -52,9 +54,18 @@ public:
 
     std::expected<void, std::error_code> start(const TcpEndpoint& ep, int backlog = SOMAXCONN);
 
+    // Explicit stop: logical close is immediate (the listening generation is
+    // detached, so restart works) and parked waiters resume with
+    // operation_canceled. The physical descriptor closes only when the last
+    // generation lease drops (in-flight accept() drains); a syscall that
+    // linearized before stop may still return success. No synchronous wait
+    // for reactor/task completion happens here.
     void stop();
 
-    sock_t native_handle() const noexcept { return fd_; }
+    // Synchronized diagnostic/borrowed snapshot of the listening descriptor.
+    // Returns invalid_socket when not listening; the value is only a snapshot
+    // and must not be cached across operations.
+    [[nodiscard]] sock_t native_handle() const noexcept;
     [[nodiscard]] EventReactor& event_loop() noexcept { return *loop_; }
     [[nodiscard]] const EventReactor& event_loop() const noexcept { return *loop_; }
     [[nodiscard]] modern_io::ConnectionArenaSettings connection_arena_settings() const noexcept {
@@ -74,10 +85,16 @@ public:
 private:
     static std::error_code last_socket_error();
 
-    void close_fd();
+    // Borrow the listening generation (null when not listening or logically
+    // closed). The lease keeps the physical descriptor alive across the
+    // accept() suspension even if stop() runs concurrently; fd-number reuse
+    // is blocked until the last lease drops.
+    [[nodiscard]] std::shared_ptr<TcpDescriptorGeneration> lease_generation() const;
 
-    sock_t fd_;
-    bool listening_;
+    // Generation presence IS the listening state: start() installs one,
+    // stop() detaches it (restart-safe).
+    std::shared_ptr<TcpDescriptorGeneration> generation_;
+    mutable std::mutex owner_mutex_;
     EventReactor* loop_;
     modern_io::ConnectionArenaSettings accepted_socket_arena_settings_{};
 };

@@ -245,7 +245,10 @@ export namespace modern::net
       virtual ~EventReactor() = default;
       [[nodiscard]] virtual IoRegistrationToken register_io(const IoRegistration& registration) = 0;
       virtual void deregister(IoRegistrationToken token) = 0;
-      virtual void deregister(int fd) = 0;
+      // Remove all registrations for fd, resuming stateful waiters with
+      // `reason` (default: closed -> bad_file_descriptor for logical close;
+      // an explicit caller stop passes cancelled -> operation_canceled).
+      virtual void deregister(int fd, IoCompletion reason = IoCompletion::closed) = 0;
       [[nodiscard]] virtual bool diagnostics_enabled(IoLogLevel) const noexcept { return false; }
       virtual void log(IoLogLevel, std::string_view) const noexcept {}
       [[nodiscard]] virtual bool is_debug_enabled() const noexcept {

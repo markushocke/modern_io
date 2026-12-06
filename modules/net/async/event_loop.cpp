@@ -320,7 +320,7 @@ void EventLoop::deregister(IoRegistrationToken token) {
     }
 }
 
-void EventLoop::deregister(int fd) {
+void EventLoop::deregister(int fd, IoCompletion reason) {
     if (fd < 0) {
         return;
     }
@@ -340,7 +340,7 @@ void EventLoop::deregister(int fd) {
     }
     }
     for (auto& waiter : closed)
-        resume_waiter(std::move(waiter), IoCompletion::closed);
+        resume_waiter(std::move(waiter), reason);
 }
 
 bool EventLoop::is_debug_enabled() const noexcept {

@@ -417,6 +417,67 @@ TEST(AsyncTcpTest, StopClearsPendingAcceptRegistration) {
     loop.stop();
 }
 
+TEST(AsyncTcpTest, StopResumesPendingAcceptWithOperationCanceled) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    modern::net::AsyncTcpServer server;
+    uint16_t port = net_io::get_free_tcp_port();
+    auto start_res = server.start(net_io::TcpEndpoint("127.0.0.1", port), 1);
+    ASSERT_TRUE((bool)start_res);
+
+    // Eager task: accept() runs until the wait_io suspension, so the
+    // registration exists before stop() below.
+    auto task = server.accept();
+    ASSERT_FALSE(task.ready());
+
+    // Explicit stop deregisters the parked waiter with
+    // IoCompletion::cancelled; the terminal result must be
+    // operation_canceled (not a hang, not bad_file_descriptor).
+    server.stop();
+
+    auto result = task.get();
+    ASSERT_FALSE((bool)result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+
+    loop.stop();
+}
+
+TEST(AsyncTcpTest, RestartAfterStopReusesListeningState) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    modern::net::AsyncTcpServer server;
+    uint16_t port = net_io::get_free_tcp_port();
+    ASSERT_TRUE((bool)server.start(net_io::TcpEndpoint("127.0.0.1", port), 1));
+    server.stop();
+    // stop() detached the generation, so the server is reusable.
+    ASSERT_TRUE((bool)server.start(net_io::TcpEndpoint("127.0.0.1", port), 1));
+    EXPECT_NE(server.native_handle(), modern::net::invalid_socket);
+
+    auto task = accept_and_echo_once(server);
+    int c = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(c, 0);
+    sockaddr_in sa{};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    inet_pton(AF_INET, "127.0.0.1", &sa.sin_addr);
+    ASSERT_EQ(::connect(c, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)), 0);
+    const char* msg = "hello";
+    ASSERT_EQ(::send(c, msg, 5, 0), 5);
+    task.get();
+    char rbuf[32];
+    int rn = ::recv(c, rbuf, sizeof(rbuf), 0);
+    ASSERT_EQ(rn, 5);
+    ASSERT_EQ(std::string(rbuf, rn), "hello");
+    ::close(c);
+
+    server.stop();
+    loop.stop();
+}
+
 TEST(AsyncTcpTest, AcceptBeforeStartRejectsWithBadFileDescriptor) {
     test_helpers::NetInit netinit;
     net_io::EventLoop& loop = net_io::EventLoop::instance();

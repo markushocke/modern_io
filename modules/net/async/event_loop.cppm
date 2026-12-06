@@ -90,8 +90,8 @@ public:
 
     void deregister(IoRegistrationToken token) override;
 
-    // Remove all registrations for fd
-    void deregister(int fd) override;
+    // Remove all registrations for fd, resuming stateful waiters with reason
+    void deregister(int fd, IoCompletion reason = IoCompletion::closed) override;
 
     [[nodiscard]] bool is_debug_enabled() const noexcept override;
 

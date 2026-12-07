@@ -37,6 +37,11 @@ import net_io.async_concepts;
 namespace modern::net {
 
 namespace {
+// Reserved ev.data.u64 identity for the wakeup pipe. Descriptor ADDs draw
+// identities from next_epoll_identity_ starting at 1, so this value is
+// never allocated to a descriptor.
+constexpr std::uint64_t wakeup_identity = ~std::uint64_t{0};
+
 void resume_waiter(FdWaiters::waiter waiter, IoCompletion completion) noexcept {
     if (waiter.operation_state && !waiter.operation_state->complete(completion))
         return;
@@ -57,6 +62,34 @@ void resume_waiter(FdWaiters::waiter waiter, IoCompletion completion) noexcept {
     }
     resume();
 }
+}
+
+std::uint64_t EventLoop::assign_identity_locked(int fd) {
+    // Allocates a fresh nonzero identity for an epoll ADD and indexes it to
+    // fd. The current identity is published on FdWaiters before the ADD, so
+    // a delivery racing the epoll_ctl still resolves to this registration.
+    // Call with mtx_ held.
+    const auto identity = next_epoll_identity_++;
+    epoll_identities_[identity] = fd;
+    return identity;
+}
+
+void EventLoop::erase_identity_locked(int fd) {
+    // Invalidates the descriptor's current identity: removes the
+    // identity -> fd index entry and clears FdWaiters::epoll_identity.
+    // Later deliveries carrying the old identity fail the lookup in run()
+    // and are ignored. Call with mtx_ held.
+#ifndef _WIN32
+    const auto record = waiters_.find(fd);
+    if (record == waiters_.end())
+        return;
+    const auto entry = epoll_identities_.find(record->second.epoll_identity);
+    if (entry != epoll_identities_.end() && entry->second == fd)
+        epoll_identities_.erase(entry);
+    record->second.epoll_identity = 0;
+#else
+    (void)fd;
+#endif
 }
 
 EventLoop& EventLoop::instance() {
@@ -275,6 +308,7 @@ void EventLoop::cancel_registration(IoRegistrationToken token) {
             if (!waiters.writers.empty()) new_mask |= EPOLLOUT;
             if (new_mask == 0) {
                 ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it->first, nullptr);
+                erase_identity_locked(it->first);
                 it = waiters_.erase(it);
                 continue;
             }
@@ -300,13 +334,15 @@ void EventLoop::deregister(IoRegistrationToken token) {
         if (!waiters.writers.empty()) new_mask |= EPOLLOUT;
         if (new_mask == 0) {
             ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, it->first, nullptr);
+            erase_identity_locked(it->first);
             it = waiters_.erase(it);
             continue;
         }
         if (new_mask != waiters.current_mask) {
             epoll_event ev{};
             ev.events = new_mask;
-            ev.data.fd = it->first;
+            // MOD preserves the registration's current identity.
+            ev.data.u64 = waiters.epoll_identity;
             if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, it->first, &ev) == 0)
                 waiters.current_mask = new_mask;
         }
@@ -329,6 +365,7 @@ void EventLoop::deregister(int fd, IoCompletion reason) {
     std::scoped_lock lock(mtx_);
 #ifndef _WIN32
     ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+    erase_identity_locked(fd);
 #endif
     auto found = waiters_.find(fd);
     if (found != waiters_.end()) {
@@ -359,7 +396,7 @@ EventLoop::EventLoop(IoDiagnostics diagnostics) : diagnostics_(std::move(diagnos
     if (wakeup_fd_ >= 0) {
         epoll_event ev{};
         ev.events = EPOLLIN;
-        ev.data.fd = wakeup_fd_;
+        ev.data.u64 = wakeup_identity;
         ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, wakeup_fd_, &ev);
     }
 #endif
@@ -415,12 +452,7 @@ void EventLoop::run() {
         }
 
         for (int i = 0; i < n; ++i) {
-            int fd = events[i].data.fd;
-            if (fd == wakeup_fd_) {
-                drain_wake_fd();
-                continue;
-            }
-            dispatch_fd(fd, events[i].events);
+            process_epoll_event(events[i].data.u64, events[i].events);
         }
 
         if (n == 0) {
@@ -436,6 +468,44 @@ void EventLoop::run() {
     finish_all();
 #endif
 }
+
+void EventLoop::process_epoll_event(std::uint64_t identity, uint32_t revents) {
+#ifndef _WIN32
+    if (identity == wakeup_identity) {
+        drain_wake_fd();
+        return;
+    }
+    int fd = -1;
+    {
+        // Only dispatch when the event identity still names the
+        // descriptor's current registration; stale deliveries from
+        // removed or re-ADDed registrations are ignored.
+        std::scoped_lock lock(mtx_);
+        const auto entry = epoll_identities_.find(identity);
+        if (entry == epoll_identities_.end())
+            return;
+        const auto record = waiters_.find(entry->second);
+        if (record == waiters_.end() || record->second.epoll_identity != identity)
+            return;
+        fd = entry->second;
+    }
+    dispatch_fd(fd, revents, identity);
+#endif
+}
+
+#ifndef _WIN32
+void EventLoop::inject_epoll_event_for_test(std::uint64_t identity, uint32_t revents) {
+    process_epoll_event(identity, revents);
+}
+
+std::uint64_t EventLoop::epoll_identity_for_test(int fd) {
+    std::scoped_lock lock(mtx_);
+    const auto record = waiters_.find(fd);
+    if (record == waiters_.end())
+        return 0;
+    return record->second.epoll_identity;
+}
+#endif
 
 void EventLoop::drain_wake_fd() {
 #ifndef _WIN32
@@ -457,8 +527,9 @@ void EventLoop::drain_wake_fd() {
     process_cancellations();
 }
 
-void EventLoop::dispatch_fd(int fd, uint32_t revents) {
+void EventLoop::dispatch_fd(int fd, uint32_t revents, std::uint64_t identity) {
     std::vector<FdWaiters::waiter> to_resume;
+    std::vector<FdWaiters::waiter> to_close;
     std::vector<std::string> trace_messages;
     {
         std::scoped_lock lock(mtx_);
@@ -467,6 +538,11 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             return;
         }
         auto& waiters = it->second;
+        if (waiters.epoll_identity != identity) {
+            // The registration was torn down or re-ADDed after run() resolved
+            // the event; this delivery belongs to a previous incarnation.
+            return;
+        }
         if (diagnostics_enabled(IoLogLevel::trace)) {
             std::ostringstream oss;
             oss << "[EventLoop] dispatch_fd fd=" << fd << " events=" << revents << " readers=" << waiters.readers.size() << " writers=" << waiters.writers.size();
@@ -487,12 +563,29 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
                     oss << "[EventLoop] dispatch_fd: reader owner_ptr=" << owner.get() << " handle=" << handle.address();
                     trace_messages.push_back(oss.str());
                 }
+                // A read/write registration shares one logical token; when
+                // one interest fires, every sibling of that token is part of
+                // the same operation and must not complete it a second time.
+                const auto leader_token = reader->token;
                 to_resume.push_back(std::move(*reader));
-                waiters.readers.erase(reader);
+                reader = waiters.readers.erase(reader);
+                for (auto sibling = waiters.readers.begin(); sibling != waiters.readers.end();) {
+                    if (sibling->token == leader_token)
+                        sibling = waiters.readers.erase(sibling);
+                    else
+                        ++sibling;
+                }
+                for (auto sibling = waiters.writers.begin(); sibling != waiters.writers.end();) {
+                    if (sibling->token == leader_token)
+                        sibling = waiters.writers.erase(sibling);
+                    else
+                        ++sibling;
+                }
                 break;
             }
         }
         if (revents & (EPOLLOUT | EPOLLERR)) {
+            std::vector<IoRegistrationToken> fired_write_tokens;
             for (auto& writer : waiters.writers) {
                 auto& handle = writer.handle;
                 auto& owner = writer.owner;
@@ -501,9 +594,20 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
                     oss << "[EventLoop] dispatch_fd: writer owner_ptr=" << owner.get() << " handle=" << handle.address();
                     trace_messages.push_back(oss.str());
                 }
+                fired_write_tokens.push_back(writer.token);
                 to_resume.push_back(std::move(writer));
             }
             waiters.writers.clear();
+            // Drop combined-interest read siblings of operations completed
+            // through their write interest so the token cannot fire twice.
+            for (auto sibling = waiters.readers.begin(); sibling != waiters.readers.end();) {
+                const bool fired = std::any_of(fired_write_tokens.begin(), fired_write_tokens.end(),
+                                               [&](IoRegistrationToken token) { return sibling->token == token; });
+                if (fired)
+                    sibling = waiters.readers.erase(sibling);
+                else
+                    ++sibling;
+            }
         }
 
         uint32_t new_mask = 0;
@@ -518,14 +622,25 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
             if (waiters.current_mask != 0) {
                 ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
             }
+            erase_identity_locked(fd);
             waiters_.erase(it);
         } else if (new_mask != waiters.current_mask) {
             epoll_event ev{};
             ev.events = new_mask;
-            ev.data.fd = fd;
+            // MOD preserves the registration's current identity.
+            ev.data.u64 = waiters.epoll_identity;
             if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &ev) == 0) {
                 waiters.current_mask = new_mask;
             } else {
+                // The epoll registration could not be updated: tear it down
+                // completely so no stale identity survives, drain the
+                // remaining waiters, and complete them terminally below.
+                ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+                erase_identity_locked(fd);
+                for (auto& reader : waiters.readers)
+                    to_close.push_back(std::move(reader));
+                for (auto& writer : waiters.writers)
+                    to_close.push_back(std::move(writer));
                 waiters_.erase(it);
             }
         }
@@ -586,6 +701,11 @@ void EventLoop::dispatch_fd(int fd, uint32_t revents) {
         if (handle && !done)
             resume_waiter(std::move(waiter), IoCompletion::ready);
     }
+
+    // epoll_ctl failures complete affected stateful waiters with a terminal
+    // error instead of silently dropping them; still outside the mutex.
+    for (auto& waiter : to_close)
+        resume_waiter(std::move(waiter), IoCompletion::closed);
 }
 
 void EventLoop::finish_all() {
@@ -646,9 +766,15 @@ void EventLoop::update_epoll_locked(int fd, uint32_t add_flags, std::unique_lock
 
     epoll_event ev{};
     ev.events = new_mask;
-    ev.data.fd = fd;
 
     int op = (waiters.current_mask == 0) ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
+    if (op == EPOLL_CTL_ADD) {
+        // Every ADD, including a re-ADD of a recycled numeric fd, gets a
+        // fresh identity so deliveries queued for the previous registration
+        // can never be attributed to it.
+        waiters.epoll_identity = assign_identity_locked(fd);
+    }
+    ev.data.u64 = waiters.epoll_identity;
 
     if (::epoll_ctl(epoll_fd_, op, fd, &ev) == 0) {
         waiters.current_mask = new_mask;
@@ -661,6 +787,12 @@ void EventLoop::update_epoll_locked(int fd, uint32_t add_flags, std::unique_lock
             }
         }
     } else {
+        if (op == EPOLL_CTL_MOD) {
+            // A failed MOD leaves the old registration armed; remove it so
+            // no stale identity keeps delivering into a torn-down record.
+            ::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+        }
+        erase_identity_locked(fd);
         std::vector<FdWaiters::waiter> to_resume;
         for (auto& reader : waiters.readers) {
             to_resume.push_back(std::move(reader));

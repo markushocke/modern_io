@@ -204,18 +204,76 @@ export namespace modern::net
       reactor_shutdown
   };
 
+  // Atomic phase/reason protocol for one managed I/O operation.
+  //
+  // A managed wait is born in `arming`. The awaiting coroutine calls
+  // `arm()` only after the reactor registration has fully returned;
+  // the arming -> armed CAS is the point after which the reactor may
+  // safely resume the coroutine handle. A completion landing while
+  // the state is still `arming` stores the reason without resuming:
+  // the terminal transition publishes the reason atomically with the
+  // phase, and the failed `arm()` lets the coroutine continue inline
+  // and observe the reason instead of suspending forever. Terminal
+  // wins once: the first completion fixes the reason and later
+  // completions lose.
   class IoOperationState {
   public:
+      // Arm transition for the awaiting coroutine. Returns true only
+      // when the state was still `arming`, in which case it becomes
+      // `armed` and the caller may suspend safely. False means a
+      // completion already won and published the terminal reason.
+      [[nodiscard]] bool arm() noexcept {
+          auto current = state_.load(std::memory_order_acquire);
+          if (decode_phase(current) != Phase::arming)
+              return false;
+          return state_.compare_exchange_strong(
+              current, encode(Phase::armed, IoCompletion::pending),
+              std::memory_order_acq_rel, std::memory_order_acquire);
+      }
+
+      // Completion protocol. Returns true only when this completion
+      // won the CAS from `armed`; the caller then owns the single
+      // coroutine-handle resume. A completion landing during `arming`
+      // stores the reason and returns false (no resume; the awaiting
+      // coroutine observes the reason inline when its arm() fails).
+      // Once terminal, the first reason wins.
       [[nodiscard]] bool complete(IoCompletion desired) noexcept {
-          auto expected = IoCompletion::pending;
-          return completion_.compare_exchange_strong(
-              expected, desired, std::memory_order_acq_rel, std::memory_order_acquire);
+          for (;;) {
+              auto current = state_.load(std::memory_order_acquire);
+              if (decode_phase(current) == Phase::terminal)
+                  return false;
+              if (state_.compare_exchange_strong(
+                      current, encode(Phase::terminal, desired),
+                      std::memory_order_acq_rel, std::memory_order_acquire)) {
+                  return decode_phase(current) == Phase::armed;
+              }
+              // Lost a concurrent arm()/complete() race; retry on the
+              // fresh state so a completion never strands an operation.
+          }
       }
+
       [[nodiscard]] IoCompletion completion() const noexcept {
-          return completion_.load(std::memory_order_acquire);
+          auto current = state_.load(std::memory_order_acquire);
+          if (decode_phase(current) != Phase::terminal)
+              return IoCompletion::pending;
+          return static_cast<IoCompletion>(current & kReasonMask);
       }
+
   private:
-      std::atomic<IoCompletion> completion_{IoCompletion::pending};
+      enum class Phase : std::uint32_t { arming = 0, armed = 1, terminal = 2 };
+      static constexpr std::uint32_t kPhaseShift = 4;
+      static constexpr std::uint32_t kPhaseMask = 0x30;
+      static constexpr std::uint32_t kReasonMask = 0x0F;
+
+      static constexpr std::uint32_t encode(Phase phase, IoCompletion reason) noexcept {
+          return (static_cast<std::uint32_t>(phase) << kPhaseShift)
+              | static_cast<std::uint32_t>(reason);
+      }
+      static constexpr Phase decode_phase(std::uint32_t state) noexcept {
+          return static_cast<Phase>((state & kPhaseMask) >> kPhaseShift);
+      }
+
+      std::atomic<std::uint32_t> state_{encode(Phase::arming, IoCompletion::pending)};
   };
 
   struct IoRegistration {

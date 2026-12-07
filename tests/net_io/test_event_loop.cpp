@@ -3,15 +3,23 @@ import net_io_async;
 import modern.runtime;
 #include <coroutine>
 #include <expected>
+#include <system_error>
 #include <atomic>
+#include <cstdint>
 #include <stop_token>
 #include <gtest/gtest.h>
 #include <thread>
 #include <chrono>
+#include <condition_variable>
+#include <memory>
+#include <mutex>
 #include <utility>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/epoll.h>
 #include <sys/un.h>
+#include <unistd.h>
 #endif
 
 using namespace net_io;
@@ -477,5 +485,312 @@ TEST(EventLoopTest, StopResumesPendingReaderAndWriter) {
 
     EXPECT_TRUE(reader_resumed);
     EXPECT_TRUE(writer_resumed);
+}
+
+// Executor whose execute() blocks until released(), letting a test observe
+// and control the exact moment a queued resume runs on the reactor thread.
+class gated_resume_executor {
+public:
+    template <class F>
+    void execute(F&& task) {
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            entered_ = true;
+            entered_cv_.notify_all();
+            release_cv_.wait(lock, [this] { return released_; });
+        }
+        static_cast<F&&>(task)();
+    }
+
+    // True if execute() was entered within the timeout, so the test can
+    // assert instead of hanging.
+    bool wait_entered() {
+        std::unique_lock<std::mutex> lock(mtx_);
+        return entered_cv_.wait_for(
+            lock, std::chrono::seconds(5), [this] { return entered_; });
+    }
+
+    void release() {
+        {
+            std::unique_lock<std::mutex> lock(mtx_);
+            released_ = true;
+        }
+        release_cv_.notify_all();
+    }
+
+private:
+    std::mutex mtx_;
+    std::condition_variable entered_cv_;
+    std::condition_variable release_cv_;
+    bool entered_ = false;
+    bool released_ = false;
+};
+
+// Q02.3 (a): a wait whose stop token is already stopped completes during
+// arming; arm() fails, the continuation runs inline and the frame never
+// suspends.
+TEST(EventLoopTest, AlreadyCancelledWaitNeverSuspends) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    modern::net::EventLoop loop;
+    std::stop_source stop;
+    stop.request_stop();
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read, modern::inline_scheduler(),
+            stop.get_token());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation();
+    auto result = pending.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// Q02.3 (b): an invalid descriptor completes terminally with
+// bad_file_descriptor before any suspension.
+TEST(EventLoopTest, InvalidDescriptorCompletesBadFileDescriptor) {
+    modern::net::EventLoop loop;
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, -1, modern::net::IOEvent::Read, modern::inline_scheduler());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation();
+    auto result = pending.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+}
+
+// Q02.3 (c): completion racing registration is never lost. With the pipe
+// pre-filled, either the reactor completes during arming (the continuation
+// then runs inline) or the armed waiter is resumed on the completion
+// scheduler; both interleavings resume exactly once with success.
+TEST(EventLoopTest, CompletionDuringRegistrationNeverLost) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    const char byte = 'x';
+    ASSERT_EQ(write(fds[1], &byte, 1), 1);
+    modern::net::EventLoop loop;
+    modern::thread_pool completion_pool{1};
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read,
+            completion_pool.get_scheduler());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation();
+    auto result = pending.get();
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    completion_pool.shutdown();
+    completion_pool.join();
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// Q02.3 (d): the queued resume closure retains the descriptor-generation
+// owner (the IoOperationState moved into the registration as owner) until
+// the handle finishes resuming. The gate proves the resume does not run
+// before release; ASan (Q02.5) proves no use-after-free when the owner is
+// dropped after the frame resumes.
+TEST(EventLoopTest, DelayedScheduledCompletionRetainsOwner) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    modern::net::EventLoop loop;
+    auto gate = std::make_shared<gated_resume_executor>();
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read, modern::scheduler{gate});
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation(); // suspends armed; registration complete
+    const char byte = 'y';
+    ASSERT_EQ(write(fds[1], &byte, 1), 1);
+    ASSERT_TRUE(gate->wait_entered());
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 0);
+
+    gate->release();
+    auto result = pending.get();
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// Q02.3 (e): combined read/write interests form one logical token; the
+// first completion wins and sibling waiters are removed, so the waiter
+// resumes exactly once.
+TEST(EventLoopTest, CombinedInterestCompletesExactlyOnce) {
+    int sv[2];
+    ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    const char byte = 'z';
+    ASSERT_EQ(write(sv[1], &byte, 1), 1);
+    modern::net::EventLoop loop;
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, sv[0], modern::net::IOEvent::Read | modern::net::IOEvent::Write,
+            modern::inline_scheduler());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation();
+    auto result = pending.get();
+    EXPECT_TRUE(result.has_value());
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    close(sv[0]);
+    close(sv[1]);
+}
+
+// Q02.3 (f): an epoll_ctl ADD failure completes the affected stateful
+// waiter terminally instead of silently erasing it. A directory descriptor
+// makes epoll_ctl(ADD) fail deterministically with EPERM.
+TEST(EventLoopTest, EpollAddFailureCompletesWaitersTerminally) {
+    const int dir_fd = ::open(".", O_RDONLY | O_DIRECTORY);
+    ASSERT_GE(dir_fd, 0);
+    modern::net::EventLoop loop;
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, dir_fd, modern::net::IOEvent::Read, modern::inline_scheduler());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation();
+    auto result = pending.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    close(dir_fd);
+}
+
+// Q02.3 (g): epoll event identity. A stale registration identity is
+// ignored deterministically through the private test seam instead of
+// timing; a fresh registration of the same numeric fd gets a new identity.
+TEST(EventLoopTest, StaleEpollIdentityIsIgnored) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    modern::net::EventLoop loop;
+    std::atomic<int> resumes_a{0};
+    std::atomic<int> resumes_b{0};
+    loop.start();
+
+    auto operation_a = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read, modern::inline_scheduler());
+        resumes_a.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+    auto operation_b = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read, modern::inline_scheduler());
+        resumes_b.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending_a = operation_a();
+    const std::uint64_t identity_a = loop.epoll_identity_for_test(fds[0]);
+    ASSERT_NE(identity_a, 0U);
+
+    // Deregister erases the fd record; the managed waiter completes
+    // synchronously with closed.
+    loop.deregister(fds[0]);
+    auto result_a = pending_a.get();
+    ASSERT_FALSE(result_a);
+    EXPECT_EQ(result_a.error(), std::make_error_code(std::errc::bad_file_descriptor));
+    EXPECT_EQ(resumes_a.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(loop.epoll_identity_for_test(fds[0]), 0U);
+
+    // The stale identity from the erased registration is ignored.
+    loop.inject_epoll_event_for_test(identity_a, EPOLLIN);
+    EXPECT_EQ(resumes_a.load(std::memory_order_relaxed), 1);
+
+    auto pending_b = operation_b();
+    const std::uint64_t identity_b = loop.epoll_identity_for_test(fds[0]);
+    ASSERT_NE(identity_b, 0U);
+    ASSERT_NE(identity_b, identity_a);
+
+    loop.inject_epoll_event_for_test(identity_a, EPOLLIN);
+    EXPECT_EQ(resumes_b.load(std::memory_order_relaxed), 0);
+
+    loop.inject_epoll_event_for_test(identity_b, EPOLLIN);
+    auto result_b = pending_b.get();
+    EXPECT_TRUE(result_b.has_value());
+    EXPECT_EQ(resumes_b.load(std::memory_order_relaxed), 1);
+
+    loop.stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+
+// Q02.3 (h): stopping the reactor resumes a pending managed wait exactly
+// once with cancellation. stop() joins the worker, so the terminal resume
+// has already been delivered when stop() returns.
+TEST(EventLoopTest, StopResumesManagedWaitWithCancellation) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    modern::net::EventLoop loop;
+    std::atomic<int> resumes{0};
+    loop.start();
+
+    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+        auto result = co_await modern::net::wait_io(
+            loop, fds[0], modern::net::IOEvent::Read, modern::inline_scheduler());
+        resumes.fetch_add(1, std::memory_order_relaxed);
+        co_return result;
+    };
+
+    auto pending = operation(); // armed and registered
+    loop.stop();                // joins; finish_all resumed the waiter
+    auto result = pending.get();
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+
+    close(fds[0]);
+    close(fds[1]);
 }
 #endif

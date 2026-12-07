@@ -32,10 +32,17 @@ export namespace modern::net {
 
         [[nodiscard]] bool await_ready() const noexcept { return false; }
 
-        void await_suspend(std::coroutine_handle<> handle) {
+        // Returns false when a completion was already published before this
+        // suspension armed the state: the coroutine then continues inline with
+        // the terminal result. Registration bookkeeping fully completes before
+        // the final arm CAS, so no completion can observe a partially set-up
+        // waiter. Raw callers (no operation state) keep the unconditional
+        // resume contract and never use this return value.
+        bool await_suspend(std::coroutine_handle<> handle) {
             IoRegistration registration{
                 fd_, events_, handle, state_, completion_scheduler_, token_, state_};
             (void)reactor_->register_io(registration);
+            return state_->arm();
         }
 
         [[nodiscard]] std::expected<void, std::error_code> await_resume() const noexcept {

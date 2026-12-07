@@ -47,7 +47,11 @@ struct FdWaiters {
     };
     std::deque<waiter> readers;
     std::deque<waiter> writers;
-        uint32_t current_mask{0}; // epoll registration mask
+    uint32_t current_mask{0}; // epoll registration mask
+    // Identity of the current epoll ADD for this descriptor (0 when not
+    // registered). Re-ADD of the same numeric fd gets a fresh identity,
+    // so events from a previous incarnation are rejected as stale.
+    std::uint64_t epoll_identity{0};
 };
 
 export class EventLoop final : public EventReactor {
@@ -103,6 +107,18 @@ public:
     [[nodiscard]] bool diagnostics_enabled(IoLogLevel level) const noexcept override;
     void log(IoLogLevel level, std::string_view message) const noexcept override;
 
+#ifndef _WIN32
+    // ---- Test-only seams (not part of the production API) -------------
+    // Deliver one synthetic epoll event through the same identity
+    // resolution and dispatch path run() uses, so stale-identity
+    // behavior can be tested deterministically without loop timing.
+    void inject_epoll_event_for_test(std::uint64_t identity, uint32_t revents);
+
+    // Current epoll ADD identity for fd (0 when not registered).
+    // Non-const: identity bookkeeping is mtx_-guarded.
+    std::uint64_t epoll_identity_for_test(int fd);
+#endif
+
     ~EventLoop();
 
     EventLoop(const EventLoop&) = delete;
@@ -117,7 +133,15 @@ private:
     // Hilfsfunktion zum Entleeren von wakeup_fd
     void drain_wake_fd();
 
-    void dispatch_fd(int fd, uint32_t revents);
+    // The event identity is re-verified under mtx_: an event resolved by
+    // run() may race a deregister/re-ADD before dispatch acquires the lock.
+    void dispatch_fd(int fd, uint32_t revents, std::uint64_t identity);
+
+    // Resolve one epoll event payload: wakeup identities drain the wake
+    // pipe, descriptor identities are resolved against the identity->fd
+    // index and rejected when stale, then dispatch_fd re-verifies under
+    // mtx_. Shared by run() and the test-only injection seam.
+    void process_epoll_event(std::uint64_t identity, uint32_t revents);
 
     void cancel_registration(IoRegistrationToken token);
     void enqueue_cancellation(IoRegistrationToken token);
@@ -126,6 +150,14 @@ private:
     void finish_all();
 
     void update_epoll_locked(int fd, uint32_t add_flags, std::unique_lock<std::mutex>& lk);
+
+    // Identity bookkeeping (mtx_ held). assign_identity_locked allocates a
+    // fresh nonzero identity for an epoll ADD and indexes it to fd; MOD keeps
+    // the descriptor's current identity. erase_identity_locked removes the
+    // identity->fd index entry and clears the descriptor's current identity,
+    // invalidating any already-queued epoll events for it.
+    std::uint64_t assign_identity_locked(int fd);
+    void erase_identity_locked(int fd);
 
 private:
     IoDiagnostics diagnostics_{};
@@ -143,6 +175,14 @@ private:
     std::atomic<std::uint64_t> next_registration_{1};
     std::mutex cancellation_mtx_;
     std::vector<IoRegistrationToken> pending_cancellations_;
+#ifndef _WIN32
+    // Monotonic source of epoll event identities; must never yield the
+    // reserved wakeup identity. Guarded by mtx_.
+    std::uint64_t next_epoll_identity_{1};
+    // Identity -> fd index. Guarded by mtx_; entries are removed on every
+    // epoll DEL / waiter-erase path so a stale event cannot hit a recycled fd.
+    std::unordered_map<std::uint64_t, int> epoll_identities_;
+#endif
 };
 
 // Compatibility default reactor used by legacy convenience overloads.

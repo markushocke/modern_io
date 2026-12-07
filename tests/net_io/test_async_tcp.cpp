@@ -803,13 +803,13 @@ TEST(AsyncTcpTest, FdReuseAfterManagedOpFrameDrain) {
         EXPECT_EQ(std::string(buf.data(), 5), "hello");
 
         const char msg[] = "bye";
-        auto write_pending =
-            replacement.async_write(std::span<const char>(msg, 5), modern::inline_scheduler(),
-                                    source.get_token());
+        auto write_pending = replacement.async_write(
+            std::span<const char>(msg, sizeof(msg)), modern::inline_scheduler(),
+            source.get_token());
         ASSERT_TRUE(write_pending.ready()) << "write should complete synchronously";
         auto write_result = write_pending.get();
         ASSERT_TRUE(write_result.has_value());
-        EXPECT_EQ(*write_result, 5);
+        EXPECT_EQ(*write_result, sizeof(msg));
     }
 
     for (int fd : held) {

@@ -32,6 +32,21 @@ class GenericAwaiterImpl {
     bool ready_{false};
     std::weak_ptr<void> self_;
     bool is_write_{false};
+    // Registration token of the pending reactor wait, set only while this
+    // awaiter is actually suspended. Invariant: a reactor registration may
+    // exist only for a suspended coroutine — every not-suspend decision must
+    // deregister before returning false, or the reactor can later read the
+    // destroyed frame's handle.
+    IoRegistrationToken reg_token_{};
+
+    void deregister_if_possible() {
+        if (reg_token_) {
+            if constexpr (requires(Registrar& r, IoRegistrationToken t) { r.deregister(t); }) {
+                reg_.deregister(reg_token_);
+            }
+            reg_token_ = {};
+        }
+    }
 public:
     GenericAwaiterImpl(int fd, Op op, Registrar reg, bool is_write)
         : fd_(fd), op_(std::move(op)), reg_(std::move(reg)), is_write_(is_write) {}
@@ -80,7 +95,7 @@ public:
                     << " self_ptr=" << owner.get();
                 runtime_debug_log(oss.str());
             }
-            reg_(fd_, h, owner);
+            reg_token_ = reg_(fd_, h, owner);
 
             // **Immediately re-check** in case data arrived before epoll_ctl took effect.
             // If op_ now returns a value, consume it and do NOT suspend.
@@ -88,6 +103,9 @@ public:
             if (r2) {
                 result_ = *r2;
                 ready_ = true;
+                // Not suspending: the registration must not outlive this
+                // frame, or the reactor can resume a destroyed coroutine.
+                deregister_if_possible();
                 return false; // do not suspend — we have the data already
             }
             auto ec2 = r2.error();
@@ -95,6 +113,7 @@ public:
                 // terminal error on re-check
                 result_ = std::unexpected(ec2);
                 ready_ = true;
+                deregister_if_possible();
                 return false;
             }
 
@@ -157,7 +176,10 @@ public:
                     << " self_ptr=" << owner.get();
                 runtime_debug_log(oss.str());
             }
-            reg_(fd_, h, owner);
+            // The coroutine remains suspended after a would_block retry,
+            // so the registration may stay; track the token so a later
+            // terminal resolution can deregister it.
+            reg_token_ = reg_(fd_, h, owner);
             return;
         }
 

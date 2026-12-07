@@ -234,37 +234,70 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
             IoCompletion::cancelled);
         return token;
     }
-    if (has_event(registration.events, IOEvent::Read)
+#ifdef _WIN32
+    const int fd = static_cast<int>(reinterpret_cast<std::uintptr_t>(registration.handle));
+#else
+    const int fd = static_cast<int>(registration.handle);
+#endif
+    if (fd < 0) {
+        // Publish closed exactly once: the previous split into
+        // register_read + register_write resumed the same waiter twice
+        // for a combined Read|Write interest.
+        resume_waiter(
+            {token, registration.resume_handle, registration.owner,
+             registration.completion_scheduler, registration.operation_state, {}},
+            IoCompletion::closed);
+        return token;
+    }
+    const bool want_read = has_event(registration.events, IOEvent::Read)
         || has_event(registration.events, IOEvent::Error)
-        || has_event(registration.events, IOEvent::Hangup)) {
-#ifdef _WIN32
-        (void)register_read(static_cast<int>(reinterpret_cast<std::uintptr_t>(registration.handle)), registration.resume_handle, registration.owner, registration.completion_scheduler, token, registration.operation_state);
-#else
-        (void)register_read(static_cast<int>(registration.handle), registration.resume_handle, registration.owner, registration.completion_scheduler, token, registration.operation_state);
-#endif
-    }
+        || has_event(registration.events, IOEvent::Hangup);
+    const bool want_write = has_event(registration.events, IOEvent::Write);
 
-    if (has_event(registration.events, IOEvent::Write)) {
-#ifdef _WIN32
-        (void)register_write(static_cast<int>(reinterpret_cast<std::uintptr_t>(registration.handle)), registration.resume_handle, registration.owner, registration.completion_scheduler, token, registration.operation_state);
-#else
-        (void)register_write(static_cast<int>(registration.handle), registration.resume_handle, registration.owner, registration.completion_scheduler, token, registration.operation_state);
-#endif
-    }
-
+    using callback_type = std::stop_callback<std::function<void()>>;
+    std::shared_ptr<callback_type> stop_callback;
     if (registration.stop_token.stop_possible()) {
-        using callback_type = std::stop_callback<std::function<void()>>;
-        auto callback = std::make_shared<callback_type>(
+        stop_callback = std::make_shared<callback_type>(
             registration.stop_token,
             std::function<void()>{[this, token] { enqueue_cancellation(token); }});
-        std::scoped_lock lock(mtx_);
-        for (auto& [fd, waiters] : waiters_) {
-            for (auto& waiter : waiters.readers)
-                if (waiter.token == token) waiter.cancellation_callback = callback;
-            for (auto& waiter : waiters.writers)
-                if (waiter.token == token) waiter.cancellation_callback = callback;
-        }
     }
+
+    {
+        // Readers and writers must be installed under ONE lock
+        // acquisition: with two acquisitions the loop thread could fire
+        // the read interest after the first registration, dispatch and
+        // free the frame, and the second registration would then read
+        // the freed handle and re-arm a stale epoll interest.
+        std::unique_lock<std::mutex> lock(mtx_);
+        auto& waiters = waiters_[fd];
+        auto insert = [&](bool writer_queue) {
+            auto& queue = writer_queue ? waiters.writers : waiters.readers;
+            if (registration.resume_handle && !registration.resume_handle.done()) {
+                for (auto& entry : queue) {
+                    if (entry.handle.address() == registration.resume_handle.address()) {
+                        if (registration.owner) {
+                            entry.owner = registration.owner;
+                        }
+                        return;
+                    }
+                }
+                queue.push_back({token, registration.resume_handle, registration.owner,
+                                 registration.completion_scheduler, registration.operation_state, {}});
+                if (stop_callback)
+                    queue.back().cancellation_callback = stop_callback;
+            }
+        };
+        if (want_read) insert(false);
+        if (want_write) insert(true);
+#ifndef _WIN32
+        uint32_t add_flags = 0;
+        if (want_read) add_flags |= EPOLLIN;
+        if (want_write) add_flags |= EPOLLOUT;
+        if (add_flags != 0)
+            update_epoll_locked(fd, add_flags, lock);
+#endif
+    }
+    wake();
     return token;
 }
 

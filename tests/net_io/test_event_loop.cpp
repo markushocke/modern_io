@@ -39,23 +39,41 @@ TEST(EventLoopTest, WakeDoesNotCrash) {
     auto &loop = EventLoop::instance();
     loop.start();
     loop.wake();
-    // small sleep to let worker process wake
+    // pacing only: no state is asserted on the worker, no flag is awaited
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     loop.stop();
+}
+
+// Q02.5: bounded yield-based spin wait replacing sleep-as-synchronization.
+// Resume flags are written by the reactor thread and observed here; a sleep
+// window is not a happens-before guarantee, an acquire-load loop is.
+template <class Pred>
+bool wait_for_flag(Pred &&pred,
+                   std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    return true;
 }
 
 // Basic register/deregister with invalid fd should resume the handle immediately.
 // We simulate an awaitable by using a coroutine that immediately sets a flag
 // when resumed. This avoids depending on the rest of the coroutine framework.
 
+// Cross-thread resume flags are std::atomic<bool>: they are written by the
+// reactor thread in await_resume and read by the test thread (Q02.5 TSan).
 struct SimpleAwaitable {
-    bool &resumed_flag;
+    std::atomic<bool> &resumed_flag;
     bool await_ready() noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) noexcept {
         // register with event loop using provided handle
         EventLoop::instance().register_read(-1, h, {});
     }
-    void await_resume() noexcept { resumed_flag = true; }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
 };
 
 struct SimpleTask {
@@ -95,31 +113,31 @@ private:
     handle_type handle_{};
 };
 
-SimpleTask test_register_invalid_fd(bool &out_flag) {
+SimpleTask test_register_invalid_fd(std::atomic<bool> &out_flag) {
     co_await SimpleAwaitable{out_flag};
 }
 
 TEST(EventLoopTest, RegisterInvalidFdResumesImmediately) {
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_register_invalid_fd(resumed);
     // coroutine should have been resumed synchronously
-    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(resumed.load(std::memory_order_acquire));
 }
 
 #ifndef _WIN32
 // Ensure the EventLoop resumes a reader when a pipe becomes readable.
 struct FdAwaitable {
     int fd;
-    bool &resumed_flag;
+    std::atomic<bool> &resumed_flag;
     bool await_ready() noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) noexcept {
         // Tests do not require an external keepalive owner token.
         EventLoop::instance().register_read(fd, h, {});
     }
-    void await_resume() noexcept { resumed_flag = true; }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
 };
 
-SimpleTask test_pipe_reader(int fd, bool &out_flag) {
+SimpleTask test_pipe_reader(int fd, std::atomic<bool> &out_flag) {
     co_await FdAwaitable{fd, out_flag};
 }
 
@@ -127,16 +145,16 @@ struct IoRegistrationAwaitable {
     modern::net::EventLoop& loop;
     int fd;
     modern::net::IOEvent events;
-    bool &resumed_flag;
+    std::atomic<bool> &resumed_flag;
 
     bool await_ready() noexcept { return false; }
     void await_suspend(std::coroutine_handle<> h) noexcept {
         loop.register_io(make_io_registration(fd, events, h));
     }
-    void await_resume() noexcept { resumed_flag = true; }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
 };
 
-SimpleTask test_io_registration(modern::net::EventLoop& loop, int fd, modern::net::IOEvent events, bool& out_flag) {
+SimpleTask test_io_registration(modern::net::EventLoop& loop, int fd, modern::net::IOEvent events, std::atomic<bool>& out_flag) {
     co_await IoRegistrationAwaitable{loop, fd, events, out_flag};
 }
 
@@ -149,7 +167,7 @@ TEST(EventLoopTest, RegisterWithPipeResumesReader) {
     auto &loop = EventLoop::instance();
     loop.start();
 
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_pipe_reader(r, resumed);
 
     // write a byte to make the read end readable
@@ -157,14 +175,14 @@ TEST(EventLoopTest, RegisterWithPipeResumesReader) {
     ssize_t nw = write(w, &b, 1);
     EXPECT_EQ(nw, 1);
 
-    // give the event loop a short moment to dispatch
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // wait (bounded) for the reactor thread to dispatch the resume
+    ASSERT_TRUE(wait_for_flag([&] { return resumed.load(std::memory_order_acquire); }));
 
     loop.stop();
 
     close(r); close(w);
 
-    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(resumed.load(std::memory_order_acquire));
 }
 
 TEST(EventLoopTest, RegisterIoWithPipeResumesReaderOnLocalLoop) {
@@ -176,14 +194,14 @@ TEST(EventLoopTest, RegisterIoWithPipeResumesReaderOnLocalLoop) {
     modern::net::EventLoop loop;
     loop.start();
 
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_io_registration(loop, r, modern::net::IOEvent::Read, resumed);
 
     const char b = 'i';
     ssize_t nw = write(w, &b, 1);
     EXPECT_EQ(nw, 1);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(wait_for_flag([&] { return resumed.load(std::memory_order_acquire); }));
 
     loop.stop();
 
@@ -205,8 +223,8 @@ TEST(EventLoopTest, MultipleReadersOnlyOneResumed) {
     auto &loop = EventLoop::instance();
     loop.start();
 
-    bool resumed1 = false;
-    bool resumed2 = false;
+    std::atomic<bool> resumed1{false};
+    std::atomic<bool> resumed2{false};
     auto task1 = test_pipe_reader(r, resumed1);
     auto task2 = test_pipe_reader(r, resumed2);
 
@@ -215,11 +233,17 @@ TEST(EventLoopTest, MultipleReadersOnlyOneResumed) {
     ssize_t nw = write(w, &b, 1);
     EXPECT_EQ(nw, 1);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // Wait (bounded) until at least one reader has been resumed by the
+    // reactor thread; stop() may resume the remaining waiter afterwards.
+    ASSERT_TRUE(wait_for_flag([&] {
+        return resumed1.load(std::memory_order_acquire)
+            || resumed2.load(std::memory_order_acquire);
+    }));
 
     // Check how many resumed BEFORE stop() — stop() may resume remaining waiters.
     // At least one of the two should have been resumed before stop().
-    int resumed_before = (resumed1 ? 1 : 0) + (resumed2 ? 1 : 0);
+    int resumed_before = (resumed1.load(std::memory_order_acquire) ? 1 : 0)
+                       + (resumed2.load(std::memory_order_acquire) ? 1 : 0);
     EXPECT_GE(resumed_before, 1);
 
     loop.stop();
@@ -239,34 +263,34 @@ TEST(EventLoopTest, DuplicateRegisterIgnored) {
 
     // awaitable that registers the same handle twice
     struct DoubleRegisterAwaitable {
-        int fd; bool &resumed_flag;
+        int fd; std::atomic<bool> &resumed_flag;
         bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h) noexcept {
             EventLoop::instance().register_read(fd, h, {});
             // second registration should be ignored by EventLoop
             EventLoop::instance().register_read(fd, h, {});
         }
-        void await_resume() noexcept { resumed_flag = true; }
+        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
     };
 
-    auto test_double_register = [&](int fd, bool &out_flag) -> SimpleTask {
+    auto test_double_register = [&](int fd, std::atomic<bool> &out_flag) -> SimpleTask {
         co_await DoubleRegisterAwaitable{fd, out_flag};
     };
 
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_double_register(r, resumed);
 
     const char b = 'd';
     ssize_t nw = write(w, &b, 1);
     EXPECT_EQ(nw, 1);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(wait_for_flag([&] { return resumed.load(std::memory_order_acquire); }));
 
     loop.stop();
 
     close(r); close(w);
 
-    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(resumed.load(std::memory_order_acquire));
 }
 #endif
 
@@ -281,20 +305,20 @@ TEST(EventLoopTest, SocketpairResumesReader) {
     auto &loop = EventLoop::instance();
     loop.start();
 
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_pipe_reader(a, resumed); // reuse reader awaitable which only needs an fd
 
     const char c = 's';
     ssize_t nw = write(b, &c, 1);
     EXPECT_EQ(nw, 1);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    ASSERT_TRUE(wait_for_flag([&] { return resumed.load(std::memory_order_acquire); }));
 
     loop.stop();
 
     close(a); close(b);
 
-    EXPECT_TRUE(resumed);
+    EXPECT_TRUE(resumed.load(std::memory_order_acquire));
 }
 
 // Thread-safety test: spawn threads that frequently call wake() and register/deregister
@@ -324,9 +348,11 @@ TEST(EventLoopTest, ThreadsafetyWakeAndRegister) {
     // repeatedly register and deregister
     for (int i = 0; i < 50; ++i) {
         // use a dummy coroutine handle: use a simple immediate-resume awaitable
-        bool resumed = false;
+        std::atomic<bool> resumed{false};
         auto task = test_pipe_reader(r, resumed);
         EventLoop::instance().deregister(r);
+        // pacing between iterations so the wake threads interleave; not
+        // synchronization (no flag is awaited here)
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
@@ -352,7 +378,7 @@ TEST(EventLoopTest, DeregisterPreventsResume) {
     auto &loop = EventLoop::instance();
     loop.start();
 
-    bool resumed = false;
+    std::atomic<bool> resumed{false};
     auto task = test_pipe_reader(r, resumed);
 
     // remove registration before making fd readable
@@ -362,13 +388,15 @@ TEST(EventLoopTest, DeregisterPreventsResume) {
     ssize_t nw = write(w, &b, 1);
     EXPECT_EQ(nw, 1);
 
+    // grace window for the (incorrect) resume that must NOT happen; this is
+    // a negative assertion, not synchronization on a flag
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     loop.stop();
 
     close(r); close(w);
 
-    EXPECT_FALSE(resumed);
+    EXPECT_FALSE(resumed.load(std::memory_order_acquire));
 }
 
 TEST(EventLoopTest, RegistrationTokenRemovesOnlyItsWaiter) {
@@ -381,23 +409,23 @@ TEST(EventLoopTest, RegistrationTokenRemovesOnlyItsWaiter) {
         modern::net::EventLoop& loop;
         int fd;
         modern::net::IoRegistrationToken& token;
-        bool& resumed;
+        std::atomic<bool>& resumed;
         bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> handle) {
             token = loop.register_io(make_io_registration(fd, modern::net::IOEvent::Read, handle));
         }
-        void await_resume() noexcept { resumed = true; }
+        void await_resume() noexcept { resumed.store(true, std::memory_order_release); }
     };
 
     auto wait = [](modern::net::EventLoop& loop, int fd,
-                   modern::net::IoRegistrationToken& token, bool& resumed) -> SimpleTask {
+                   modern::net::IoRegistrationToken& token, std::atomic<bool>& resumed) -> SimpleTask {
         co_await TokenAwaitable{loop, fd, token, resumed};
     };
 
     modern::net::IoRegistrationToken first_token;
     modern::net::IoRegistrationToken second_token;
-    bool first_resumed = false;
-    bool second_resumed = false;
+    std::atomic<bool> first_resumed{false};
+    std::atomic<bool> second_resumed{false};
     auto first = wait(loop, fds[0], first_token, first_resumed);
     auto second = wait(loop, fds[0], second_token, second_resumed);
     ASSERT_TRUE(static_cast<bool>(first_token));
@@ -407,13 +435,14 @@ TEST(EventLoopTest, RegistrationTokenRemovesOnlyItsWaiter) {
     loop.deregister(first_token);
     const char byte = 't';
     ASSERT_EQ(write(fds[1], &byte, 1), 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    // the still-registered second waiter must resume on the data
+    ASSERT_TRUE(wait_for_flag([&] { return second_resumed.load(std::memory_order_acquire); }));
     loop.stop();
 
     close(fds[0]);
     close(fds[1]);
-    EXPECT_FALSE(first_resumed);
-    EXPECT_TRUE(second_resumed);
+    EXPECT_FALSE(first_resumed.load(std::memory_order_acquire));
+    EXPECT_TRUE(second_resumed.load(std::memory_order_acquire));
 }
 
 TEST(EventLoopTest, CancellationResumesOnInjectedSchedulerExactlyOnce) {
@@ -460,19 +489,19 @@ TEST(EventLoopTest, StopResumesPendingReaderAndWriter) {
     auto &loop = EventLoop::instance();
     loop.start();
 
-    bool reader_resumed = false;
-    bool writer_resumed = false;
+    std::atomic<bool> reader_resumed{false};
+    std::atomic<bool> writer_resumed{false};
     auto reader_task = test_pipe_reader(r, reader_resumed);
 
     // writer awaitable: register write on the write end
     struct FdWriteAwaitable {
-        int fd; bool &resumed_flag;
+        int fd; std::atomic<bool> &resumed_flag;
         bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h) noexcept { EventLoop::instance().register_write(fd, h, {}); }
-        void await_resume() noexcept { resumed_flag = true; }
+        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
     };
 
-    auto test_pipe_writer = [&](int fd, bool &out_flag) -> SimpleTask {
+    auto test_pipe_writer = [&](int fd, std::atomic<bool> &out_flag) -> SimpleTask {
         co_await FdWriteAwaitable{fd, out_flag};
     };
 
@@ -483,8 +512,8 @@ TEST(EventLoopTest, StopResumesPendingReaderAndWriter) {
 
     close(r); close(w);
 
-    EXPECT_TRUE(reader_resumed);
-    EXPECT_TRUE(writer_resumed);
+    EXPECT_TRUE(reader_resumed.load(std::memory_order_acquire));
+    EXPECT_TRUE(writer_resumed.load(std::memory_order_acquire));
 }
 
 // Executor whose execute() blocks until released(), letting a test observe

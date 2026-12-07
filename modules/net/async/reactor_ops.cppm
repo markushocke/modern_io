@@ -174,15 +174,33 @@ export namespace modern::net {
         return run_registered_write(fd, std::move(op_callable), std::move(reg));
     }
 
+    // Registrar returned to GenericAwaiterImpl: hands back the registration
+    // token and can deregister it, so the awaiter can honor the invariant
+    // that a registration exists only while the coroutine is suspended.
+    class reactor_registrar {
+        EventReactor& loop_;
+        IOEvent events_;
+    public:
+        reactor_registrar(EventReactor& loop, IOEvent events)
+            : loop_(loop), events_(events) {}
+
+        template<typename Fd>
+        [[nodiscard]] IoRegistrationToken operator()(Fd&& fd, std::coroutine_handle<> h,
+                                                      std::shared_ptr<void> owner) {
+            return loop_.register_io(
+                make_io_registration(std::forward<Fd>(fd), events_, h, std::move(owner)));
+        }
+
+        void deregister(IoRegistrationToken token) { loop_.deregister(token); }
+    };
+
     // Compatibility adapters for the runtime-facing EventReactor bridge. The
     // in-repo EventLoop is only one implementation of that bridge.
     template<typename StreamOrFd, typename Op>
     IoTask<std::expected<std::size_t, std::error_code>>
     read_some_async_on(EventReactor& loop, StreamOrFd&& s, Op op) {
         return read_some_async_generic(std::forward<StreamOrFd>(s), std::forward<Op>(op),
-            [&loop](auto& fd, std::coroutine_handle<> h, std::shared_ptr<void> owner){
-                loop.register_io(make_io_registration(fd, IOEvent::Read, h, std::move(owner)));
-            }
+            reactor_registrar(loop, IOEvent::Read)
         );
     }
 
@@ -190,9 +208,7 @@ export namespace modern::net {
     IoTask<std::expected<std::size_t, std::error_code>>
     write_some_async_on(EventReactor& loop, StreamOrFd&& s, Op op) {
         return write_some_async_generic(std::forward<StreamOrFd>(s), std::forward<Op>(op),
-            [&loop](auto& fd, std::coroutine_handle<> h, std::shared_ptr<void> owner){
-                loop.register_io(make_io_registration(fd, IOEvent::Write, h, std::move(owner)));
-            }
+            reactor_registrar(loop, IOEvent::Write)
         );
     }
 

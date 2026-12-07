@@ -154,6 +154,12 @@ IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcp
         co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
     }
 
+    // Forward the caller token and the listener generation's close signal
+    // into one stop_source: whichever fires first cancels the blocked wait.
+    // The source and its callbacks live as frame locals so they outlive every
+    // suspension of the accepting coroutine.
+    LinkedCloseStop linked(token, gen->get_token());
+
     for (;;) {
         if (gen->is_closed()) {
             // Logical close won while we held the lease: report it instead
@@ -216,7 +222,7 @@ IoTask<std::expected<std::shared_ptr<AsyncTcpSocket>, std::error_code>> AsyncTcp
         }
 
         auto ready = co_await wait_io(
-            *loop_, fd, IOEvent::Read, completion_scheduler, token);
+            *loop_, fd, IOEvent::Read, completion_scheduler, linked.get_token());
         if (!ready)
             co_return std::unexpected(ready.error());
     }

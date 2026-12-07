@@ -89,18 +89,12 @@ public:
         std::span<char> buf,
         modern::scheduler completion_scheduler,
         std::stop_token token) {
-        for (;;) {
-            if (token.stop_requested())
-                co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-            auto result = socket_->read_some(buf);
-            if (result || !is_would_block(result.error()))
-                co_return result;
-            auto ready = co_await wait_io(
-                socket_->event_loop(), socket_->native_handle(), IOEvent::Read,
-                completion_scheduler, token);
-            if (!ready)
-                co_return std::unexpected(ready.error());
-        }
+        // Delegate to the socket's scheduler/token-aware owning operation:
+        // its frame holds the descriptor generation lease and the linked
+        // caller/close stop token, and rechecks the generation before every
+        // syscall, so a concurrent close() can never touch a recycled
+        // descriptor. No raw native-handle registration here.
+        co_return co_await socket_->async_read(buf, completion_scheduler, token);
     }
 
     // Pointer/size overload to satisfy AsyncInputStream concept
@@ -126,18 +120,10 @@ public:
         std::span<const char> buf,
         modern::scheduler completion_scheduler,
         std::stop_token token) {
-        for (;;) {
-            if (token.stop_requested())
-                co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-            auto result = socket_->write_some(buf);
-            if (result || !is_would_block(result.error()))
-                co_return result;
-            auto ready = co_await wait_io(
-                socket_->event_loop(), socket_->native_handle(), IOEvent::Write,
-                completion_scheduler, token);
-            if (!ready)
-                co_return std::unexpected(ready.error());
-        }
+        // Same owning-frame delegation as read_async above: the socket's
+        // managed operation owns the generation lease and the linked stop
+        // token; this adapter takes no descriptor or registration of its own.
+        co_return co_await socket_->async_write(buf, completion_scheduler, token);
     }
 
     // Pointer/size overload to satisfy AsyncOutputStream concept

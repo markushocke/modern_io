@@ -15,7 +15,12 @@
 #include <string>
 #include <chrono>
 #include <memory_resource>
+#include <fcntl.h>
+#include <stop_token>
+#include <vector>
+#include <cerrno>
 
+import modern.runtime;
 import modern_io.connection_arena;
 import net_io.async_tcp_server;
 import net_io.async_tcp_socket;
@@ -367,10 +372,18 @@ TEST(AsyncTcpTest, StopClearsPendingAcceptRegistration) {
 
     const int stale_fd = first_server.native_handle();
     {
+        // Eager task: the accept registration exists before stop() below.
         auto pending_accept = first_server.accept();
         ASSERT_FALSE(pending_accept.ready());
         first_server.stop();
-        pending_accept.detach();
+        // Observe the parked accept's actual terminal result (stop resumes
+        // it with operation_canceled) instead of detaching.
+        auto result = pending_accept.get();
+        ASSERT_FALSE((bool)result);
+        EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+        // Scope exit destroys the accept frame, dropping its generation
+        // lease; the stale listening descriptor is physically closed here,
+        // before the fd-reuse loop below.
     }
 
     bool reused_fd = false;
@@ -492,4 +505,319 @@ TEST(AsyncTcpTest, AcceptBeforeStartRejectsWithBadFileDescriptor) {
 
     loop.stop();
 }
+
+namespace {
+
+// TEST-NET-1 (RFC 5737) address that blackholes traffic: a connect() to it
+// stays EINPROGRESS long enough for a test to observe a parked operation.
+void make_blackhole_addr(const char* ip, std::uint16_t port,
+                         sockaddr_storage& out, socklen_t& out_len) {
+    sockaddr_in sin{};
+    sin.sin_family = AF_INET;
+    ::inet_pton(AF_INET, ip, &sin.sin_addr);
+    sin.sin_port = ::htons(port);
+    std::memcpy(&out, &sin, sizeof(sin));
+    out_len = static_cast<socklen_t>(sizeof(sin));
+}
+
+// Fill this socket's send buffer so a ::send() reports EAGAIN (the peer's
+// receive window bounds AF_UNIX flow control, hence both sides are sized).
+// Returns true when EAGAIN was observed.
+static bool prefill_send_buffer_to_eagain(int fd, int peer_fd) {
+    int size = 2048;
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    ::setsockopt(peer_fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    EXPECT_GE(flags, 0);
+    EXPECT_EQ(::fcntl(fd, F_SETFL, flags | O_NONBLOCK), 0);
+    std::vector<char> chunk(1024);
+    for (int i = 0; i < 4096; ++i) {
+        const auto sent = ::send(fd, chunk.data(), chunk.size(), MSG_NOSIGNAL);
+        if (sent < 0) {
+            if (errno == EAGAIN) {
+                return true;
+            }
+            EXPECT_EQ(errno, EAGAIN);
+            return false;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
+// Plan Q02.4.4: simultaneous close vs. a blocked managed read. The close
+// token must resume the parked operation with a terminal error; the caller
+// sees bad_file_descriptor and no second completion is delivered.
+TEST(AsyncTcpTest, CloseResumesParkedManagedReadWithBadFileDescriptor) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    modern::net::AsyncTcpSocket client(sv[0], false, loop);
+
+    std::array<char, 16> buf{};
+    std::stop_source source;
+    auto pending = client.async_read(std::span<char>(buf.data(), buf.size()),
+                                     modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected the read to park on an idle socket";
+
+    client.close();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+
+    ::close(sv[1]);
+    loop.stop();
+}
+
+// Plan Q02.4.4: simultaneous close vs. a blocked managed write. Same
+// terminal contract as the read case, with a real EAGAIN wait.
+TEST(AsyncTcpTest, CloseResumesParkedManagedWriteWithBadFileDescriptor) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    ASSERT_TRUE(prefill_send_buffer_to_eagain(sv[0], sv[1]));
+    modern::net::AsyncTcpSocket client(sv[0], false, loop);
+
+    std::stop_source source;
+    std::vector<char> payload(8192);
+    auto pending = client.async_write(std::span<const char>(payload.data(), payload.size()),
+                                      modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected the write to park on a full send buffer";
+
+    client.close();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+
+    ::close(sv[1]);
+    loop.stop();
+}
+
+// Plan Q02.4.4: caller stop races a parked managed accept. The linked token
+// resumes the parked accept exactly once with operation_canceled; server
+// stop() afterwards is still clean.
+TEST(AsyncTcpTest, CallerStopResumesPendingManagedAcceptWithOperationCanceled) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    modern::net::AsyncTcpServer server;
+    uint16_t port = net_io::get_free_tcp_port();
+    ASSERT_TRUE((bool)server.start(net_io::TcpEndpoint("127.0.0.1", port), 1));
+
+    std::stop_source source;
+    auto pending = server.accept(modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected accept to park with no pending connection";
+
+    source.request_stop();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+
+    server.stop();
+    loop.stop();
+}
+
+// Plan Q02.4.4: caller stop races a parked managed read; the operation ends
+// with operation_canceled (no close is involved).
+TEST(AsyncTcpTest, CallerStopResumesParkedManagedReadWithOperationCanceled) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    modern::net::AsyncTcpSocket client(sv[0], false, loop);
+
+    std::array<char, 16> buf{};
+    std::stop_source source;
+    auto pending = client.async_read(std::span<char>(buf.data(), buf.size()),
+                                     modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected the read to park on an idle socket";
+
+    source.request_stop();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+
+    ::close(sv[1]);
+    loop.stop();
+}
+
+// Plan Q02.4.4: caller stop races a parked managed write; same contract as
+// the read case.
+TEST(AsyncTcpTest, CallerStopResumesParkedManagedWriteWithOperationCanceled) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    ASSERT_TRUE(prefill_send_buffer_to_eagain(sv[0], sv[1]));
+    modern::net::AsyncTcpSocket client(sv[0], false, loop);
+
+    std::stop_source source;
+    std::vector<char> payload(8192);
+    auto pending = client.async_write(std::span<const char>(payload.data(), payload.size()),
+                                      modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected the write to park on a full send buffer";
+
+    source.request_stop();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+
+    ::close(sv[1]);
+    loop.stop();
+}
+
+// Plan Q02.4.4: close races a blocked managed connect. The parked connect
+// must terminate with a terminal error (the close path wins the race, or the
+// caller-stop path applies), without hanging or leaking the descriptor.
+TEST(AsyncTcpTest, CloseResumesBlockedManagedConnectWithTerminalError) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    sockaddr_storage addr{};
+    socklen_t addr_len = 0;
+    make_blackhole_addr("192.0.2.1", 9, addr, addr_len);
+    modern::net::AsyncTcpSocket client;
+    std::stop_source source;
+
+    auto pending = client.async_connect(addr, addr_len, modern::inline_scheduler(),
+                                        source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected connect to park on the blackhole address";
+
+    client.close();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_TRUE(result.error() == std::make_error_code(std::errc::bad_file_descriptor) ||
+                result.error() == std::make_error_code(std::errc::operation_canceled))
+        << "unexpected error: " << result.error().message();
+
+    loop.stop();
+}
+
+// Plan Q02.4.4: caller stop races a blocked managed connect; the linked
+// token resumes the parked connect with operation_canceled exactly once.
+TEST(AsyncTcpTest, CallerStopResumesBlockedConnectWithOperationCanceled) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    sockaddr_storage addr{};
+    socklen_t addr_len = 0;
+    make_blackhole_addr("192.0.2.1", 9, addr, addr_len);
+    modern::net::AsyncTcpSocket client;
+    std::stop_source source;
+
+    auto pending = client.async_connect(addr, addr_len, modern::inline_scheduler(),
+                                        source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected connect to park on the blackhole address";
+
+    source.request_stop();
+    auto result = pending.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(result.error(), std::make_error_code(std::errc::operation_canceled));
+
+    loop.stop();
+}
+
+// Plan Q02.4.4: fd-reuse safety. After the generation drained (the frame is
+// destroyed on completion), the kernel may hand the same fd number to a new
+// socket; operations on the replacement descriptor must work and must not be
+// confused with the stale registration. Never dup2: real kernel allocation
+// only, bounded reclaim loop.
+TEST(AsyncTcpTest, FdReuseAfterManagedOpFrameDrain) {
+    test_helpers::NetInit netinit;
+    net_io::EventLoop& loop = net_io::EventLoop::instance();
+    loop.start();
+
+    int sv[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv), 0);
+    const int stale_fd = sv[0];
+
+    {
+        modern::net::AsyncTcpSocket client(stale_fd, false, loop);
+        std::array<char, 16> buf{};
+        std::stop_source source;
+        auto pending = client.async_read(std::span<char>(buf.data(), buf.size()),
+                                         modern::inline_scheduler(), source.get_token());
+        ASSERT_FALSE(pending.ready()) << "expected the read to park on an idle socket";
+
+        // Probe while the frame is parked: allocate a throwaway socket; if the
+        // kernel hands out stale_fd the descriptor is not yet reusable, so
+        // close it and retry.
+        int probe = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(probe, 0);
+        EXPECT_NE(probe, stale_fd)
+            << "stale fd was handed out while the generation still held it";
+        ::close(probe);
+
+        client.close();
+        auto result = pending.get();
+        ASSERT_FALSE(result.has_value());
+        EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+    }
+    // Generation drained; bounded loop to reclaim the exact fd number.
+    bool reused = false;
+    std::vector<int> held;
+    for (int i = 0; i < 256; ++i) {
+        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        ASSERT_GE(fd, 0);
+        held.push_back(fd);
+        if (fd == stale_fd) {
+            reused = true;
+            break;
+        }
+    }
+    EXPECT_TRUE(reused) << "stale fd number was not reclaimed within 256 allocations";
+
+    // End-to-end on a guaranteed-distinct socketpair: fd-ctor client on
+    // sv2[0], peer writes, managed read returns the bytes; managed write to
+    // the peer also succeeds. The replacement descriptor sees no stale
+    // registrations or completions.
+    int sv2[2] = {-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv2), 0);
+    ASSERT_NE(sv2[0], stale_fd);
+    {
+        modern::net::AsyncTcpSocket replacement(sv2[0], false, loop);
+        ASSERT_EQ(::send(sv2[1], "hello", 5, 0), 5);
+        std::stop_source source;
+        std::array<char, 16> buf{};
+        auto read_pending = replacement.async_read(std::span<char>(buf.data(), buf.size()),
+                                                   modern::inline_scheduler(),
+                                                   source.get_token());
+        ASSERT_TRUE(read_pending.ready()) << "read should complete with data pending";
+        auto read_result = read_pending.get();
+        ASSERT_TRUE(read_result.has_value());
+        EXPECT_EQ(*read_result, 5);
+        EXPECT_EQ(std::string(buf.data(), 5), "hello");
+
+        const char msg[] = "bye";
+        auto write_pending =
+            replacement.async_write(std::span<const char>(msg, 5), modern::inline_scheduler(),
+                                    source.get_token());
+        ASSERT_TRUE(write_pending.ready()) << "write should complete synchronously";
+        auto write_result = write_pending.get();
+        ASSERT_TRUE(write_result.has_value());
+        EXPECT_EQ(*write_result, 5);
+    }
+
+    for (int fd : held) {
+        ::close(fd);
+    }
+    ::close(sv[1]);
+    ::close(sv2[1]);
+    loop.stop();
+}
+
 #endif

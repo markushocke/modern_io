@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cerrno>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <system_error>
 #include <utility>
@@ -109,6 +110,50 @@ private:
     mutable std::mutex mutex_;
     bool closed_ = false;
     std::stop_source stop_source_;
+};
+
+// Combines a caller-supplied stop token with a descriptor generation's
+// close token into one local stop source, so the reactor wait sees a single
+// linked token (Q02.4): whichever fires first — caller stop or concurrent
+// close — forwards request_stop() to `source_`, and an already-requested
+// source is observed immediately by callback construction.
+//
+// Use ONLY as a named coroutine-frame (or block-scope) local, never as a
+// member or heap object:
+// - `source_` is declared first, so both callbacks can safely fire during
+//   construction (immediate invocation for already-requested tokens).
+// - The callbacks are declared after `source_`, so destruction uninstalls
+//   them before the source dies; a callback can never observe a destroyed
+//   source, and the frame's lifetime guarantees the callbacks and the lease
+//   outlive every suspension point.
+//
+// Lock-free: forwarding runs inside stop-callback machinery, so it must not
+// take any mutex.
+class LinkedCloseStop {
+    // Named forwarding functor: std::stop_callback takes the CALLABLE's type
+    // as its template argument, so an unnamed lambda cannot be spelled here.
+    struct ForwardStop {
+        std::stop_source* source;
+        void operator()() const noexcept { source->request_stop(); }
+    };
+
+public:
+    LinkedCloseStop(std::stop_token caller_token, std::stop_token close_token) {
+        caller_cb_.emplace(caller_token, ForwardStop{&source_});
+        close_cb_.emplace(close_token, ForwardStop{&source_});
+    }
+
+    LinkedCloseStop(const LinkedCloseStop&) = delete;
+    LinkedCloseStop& operator=(const LinkedCloseStop&) = delete;
+    LinkedCloseStop(LinkedCloseStop&&) = delete;
+    LinkedCloseStop& operator=(LinkedCloseStop&&) = delete;
+
+    [[nodiscard]] std::stop_token get_token() noexcept { return source_.get_token(); }
+
+private:
+    std::stop_source source_;
+    std::optional<std::stop_callback<ForwardStop>> caller_cb_;
+    std::optional<std::stop_callback<ForwardStop>> close_cb_;
 };
 
 // Unwind a partially constructed descriptor: exactly-once physical close.

@@ -5,6 +5,7 @@ module;
 #include <memory>
 #include <span>
 #include <system_error>
+#include <type_traits>
 
 #ifdef _WIN32
   #include <winsock2.h>
@@ -24,6 +25,7 @@ import modern_io.connection_arena;
 import net_io_base;
 import net_io.event_loop;
 import net_io.async_utils;
+import net_io.generic_awaiter;
 import net_io.task;
 import modern.task_environment;
 
@@ -190,37 +192,40 @@ bool AsyncTcpSocket::ensure_socket(int family) {
     return true;
 }
 
-IoTask<std::expected<void, std::error_code>>
-AsyncTcpSocket::async_connect(const sockaddr_storage& addr, socklen_t len) {
-    // Named coroutine (not a lambda): the frame's captures must outlive any
-    // suspension. Adopt the task environment, then delegate.
-    auto completion_scheduler = co_await modern::this_task::scheduler();
-    auto token = co_await modern::this_task::stop_token();
-    co_return co_await async_connect(addr, len, completion_scheduler, token);
-}
+namespace {
 
+// Value-only setup bundle for one connect attempt. The 4-arg async_connect
+// runs its synchronous prologue as a plain member call and moves this bundle
+// into a file-local coroutine, so the member function never appears in a
+// suspended coroutine frame and no raw `this`, fd, or reference to a
+// caller-owned sockaddr can outlive the call.
+struct ConnectSetup {
+    std::expected<void, std::error_code> early_result{};
+    std::shared_ptr<TcpDescriptorGeneration> gen;
+    sockaddr_storage addr{};
+    socklen_t addr_len = 0;
+};
+
+// Owning connect coroutine. Every value the frame touches is copied in:
+// ConnectSetup carries the generation lease and an address copy, the
+// LinkedCloseStop frame-local owns the stop source and both callbacks, and
+// the descriptor is only ever reached through the generation lease. The
+// connect attempt itself happens exactly once; EALREADY is never retried
+// (it would be mis-mapped as a hard error instead of continuing the wait).
 IoTask<std::expected<void, std::error_code>>
-AsyncTcpSocket::async_connect(
-    const sockaddr_storage& addr,
-    socklen_t len,
+connect_task(
+    EventReactor& loop,
+    ConnectSetup setup,
     modern::scheduler completion_scheduler,
-    std::stop_token token) {
-    if (token.stop_requested())
-        co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
-    if (!ensure_socket(addr.ss_family))
-        co_return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
-
-    // Lease the generation after creation: the lease keeps the physical
-    // descriptor alive across the wait_io suspension even if close() runs
-    // concurrently. A close that wins before the completion report resumes
-    // the waiter with closed -> bad_file_descriptor.
-    auto gen = lease_generation();
-    if (!gen)
-        co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+    std::stop_token caller_token) {
+    if (!setup.early_result)
+        co_return setup.early_result;
+    auto& gen = setup.gen;
+    LinkedCloseStop linked(caller_token, gen->get_token());
     const sock_t fd = gen->native_handle();
 
     const auto result = ::connect(
-        fd, reinterpret_cast<const sockaddr*>(&addr), len);
+        fd, reinterpret_cast<const sockaddr*>(&setup.addr), setup.addr_len);
     if (result != 0) {
 #ifdef _WIN32
         const auto error = WSAGetLastError();
@@ -232,8 +237,15 @@ AsyncTcpSocket::async_connect(
             co_return std::unexpected(map_tcp_errno(error));
 #endif
         auto ready = co_await wait_io(
-            *loop_, fd, IOEvent::Write, completion_scheduler, token);
+            loop, fd, IOEvent::Write, completion_scheduler, linked.get_token());
         if (!ready) co_return std::unexpected(ready.error());
+        // The wait may have been resumed by the close protocol after the
+        // descriptor was marked closed, or by caller cancellation: recheck
+        // before touching the descriptor again.
+        if (gen->is_closed())
+            co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+        if (caller_token.stop_requested())
+            co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
     }
 
     int socket_error = 0;
@@ -249,6 +261,140 @@ AsyncTcpSocket::async_connect(
     if (socket_error != 0)
         co_return std::unexpected(std::error_code(socket_error, std::system_category()));
     co_return std::expected<void, std::error_code> {};
+}
+
+// Owning stream operation used by BOTH the managed overloads (explicit
+// scheduler/token) and the legacy overloads (task-environment adopted, then
+// delegated here). The frame owns everything it touches: the generation
+// lease, the buffer copy, the LinkedCloseStop source/callbacks. No member
+// frame, no raw `this`, and no reactor registration outside wait_io:
+//   - The generation is rechecked (open + caller stop) before every syscall,
+//     so a close() or cancellation that lands during a wait never reaches a
+//     recycled descriptor.
+//   - Real EAGAIN/EWOULDBLOCK resumes through the same linked token and is
+//     followed by another loop iteration, which is the normal path.
+template<typename Buffer>
+IoTask<std::expected<std::size_t, std::error_code>>
+managed_stream_op(
+    std::shared_ptr<TcpDescriptorGeneration> gen,
+    EventReactor& loop,
+    Buffer buf,
+    modern::scheduler completion_scheduler,
+    std::stop_token caller_token) {
+    if (!gen)
+        co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+    LinkedCloseStop linked(caller_token, gen->get_token());
+    constexpr bool kWrite = std::is_same_v<Buffer, std::span<const char>>;
+    const sock_t fd = gen->native_handle();
+    for (;;) {
+        if (gen->is_closed())
+            co_return std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+        if (caller_token.stop_requested())
+            co_return std::unexpected(std::make_error_code(std::errc::operation_canceled));
+        std::error_code ec;
+        ssize_t n = -1;
+        if constexpr (kWrite) {
+#ifdef _WIN32
+            n = ::send(fd, buf.data(), static_cast<int>(buf.size()), 0);
+            if (n < 0) ec = map_tcp_errno(WSAGetLastError());
+#else
+            n = ::send(fd, buf.data(), buf.size(), 0);
+            if (n < 0) ec = map_tcp_errno(errno);
+#endif
+        } else {
+#ifdef _WIN32
+            n = ::recv(fd, buf.data(), static_cast<int>(buf.size()), 0);
+            if (n < 0) ec = map_tcp_errno(WSAGetLastError());
+#else
+            n = ::recv(fd, buf.data(), buf.size(), 0);
+            if (n < 0) ec = map_tcp_errno(errno);
+#endif
+        }
+        if (n >= 0)
+            co_return static_cast<std::size_t>(n);  // 0 == EOF preserved
+        if (!is_would_block(ec))
+            co_return std::unexpected(ec);
+        auto ready = co_await wait_io(
+            loop, fd, kWrite ? IOEvent::Write : IOEvent::Read,
+            completion_scheduler, linked.get_token());
+        if (!ready) co_return std::unexpected(ready.error());
+    }
+}
+
+} // namespace
+
+IoTask<std::expected<void, std::error_code>>
+AsyncTcpSocket::async_connect(const sockaddr_storage& addr, socklen_t len) {
+    // Named coroutine (not a lambda): the frame's captures must outlive any
+    // suspension. Adopt the task environment, then delegate.
+    auto completion_scheduler = co_await modern::this_task::scheduler();
+    auto token = co_await modern::this_task::stop_token();
+    co_return co_await async_connect(addr, len, completion_scheduler, token);
+}
+
+IoTask<std::expected<void, std::error_code>>
+AsyncTcpSocket::async_connect(
+    const sockaddr_storage& addr,
+    socklen_t len,
+    modern::scheduler completion_scheduler,
+    std::stop_token token) {
+    // Plain member prologue, not a coroutine: stop check, descriptor
+    // creation, generation lease, and the caller's address copy all happen
+    // here, and nothing from this call survives into the coroutine frame.
+    // The lease keeps the physical descriptor alive across the connect
+    // coroutine's wait_io suspension even if close() runs concurrently; a
+    // close that wins before the completion report resumes the waiter with
+    // closed -> bad_file_descriptor.
+    ConnectSetup setup;
+    setup.addr = addr;
+    setup.addr_len = len;
+    if (token.stop_requested()) {
+        setup.early_result = std::unexpected(std::make_error_code(std::errc::operation_canceled));
+    } else if (!ensure_socket(addr.ss_family)) {
+        setup.early_result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+    } else {
+        setup.gen = lease_generation();
+        if (!setup.gen)
+            setup.early_result = std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+    }
+    return connect_task(*loop_, std::move(setup), completion_scheduler, token);
+}
+
+IoTask<std::expected<std::size_t, std::error_code>>
+AsyncTcpSocket::async_read(std::span<char> buf) {
+    // Legacy overload: adopt the caller's task environment, then delegate to
+    // the managed implementation. The wrapper frame holds `this` only to
+    // forward; it takes no lease, touches no descriptor, and performs no
+    // registration — all lifetime safety lives in managed_stream_op's frame.
+    auto completion_scheduler = co_await modern::this_task::scheduler();
+    auto token = co_await modern::this_task::stop_token();
+    co_return co_await async_read(buf, completion_scheduler, token);
+}
+
+IoTask<std::expected<std::size_t, std::error_code>>
+AsyncTcpSocket::async_read(
+    std::span<char> buf,
+    modern::scheduler completion_scheduler,
+    std::stop_token token) {
+    // Non-coroutine member: the generation lease is taken synchronously and
+    // moved into the owning frame; no member frame is ever suspended.
+    return managed_stream_op(lease_generation(), *loop_, buf, completion_scheduler, token);
+}
+
+IoTask<std::expected<std::size_t, std::error_code>>
+AsyncTcpSocket::async_write(std::span<const char> buf) {
+    // Legacy overload: same delegation pattern as async_read.
+    auto completion_scheduler = co_await modern::this_task::scheduler();
+    auto token = co_await modern::this_task::stop_token();
+    co_return co_await async_write(buf, completion_scheduler, token);
+}
+
+IoTask<std::expected<std::size_t, std::error_code>>
+AsyncTcpSocket::async_write(
+    std::span<const char> buf,
+    modern::scheduler completion_scheduler,
+    std::stop_token token) {
+    return managed_stream_op(lease_generation(), *loop_, buf, completion_scheduler, token);
 }
 
 } // namespace modern::net

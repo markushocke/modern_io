@@ -29,7 +29,6 @@ export module net_io.async_tcp_socket;
 
 import modern_io.connection_arena;
 import net_io_base;
-import net_io.generic_awaiter;
 import net_io.event_loop;
 import net_io.async_utils;
 import net_io.task;
@@ -107,31 +106,33 @@ public:
     [[nodiscard]] const std::optional<TcpEndpoint>& peer_endpoint() const noexcept { return peer_endpoint_; }
     void set_peer_endpoint(TcpEndpoint peer) { peer_endpoint_ = std::move(peer); }
 
-    [[nodiscard]] auto async_read(std::span<char> buf) {
-        return read_some_async_on(
-            *loop_,
-            [this]() -> sock_t { return this->native_handle(); },
-            [this, buf](sock_t&) -> std::expected<std::size_t, std::error_code> {
-                std::error_code ec;
-                auto n = low_level_read(buf.data(), buf.size(), ec);
-                if (ec) return std::unexpected(ec);
-                return static_cast<std::size_t>(n);
-            }
-        );
-    }
+    // Legacy overload: adopts the current task's completion scheduler and
+    // stop token, then delegates to the managed overload. Defined
+    // out-of-line in the implementation unit; the read loop itself lives in
+    // an owning coroutine frame (generation lease, linked close/caller stop
+    // token, generation rechecked before every syscall).
+    [[nodiscard]] IoTask<std::expected<std::size_t, std::error_code>> async_read(
+        std::span<char> buf);
 
-    [[nodiscard]] auto async_write(std::span<const char> buf) {
-        return write_some_async_on(
-            *loop_,
-            [this]() -> sock_t { return this->native_handle(); },
-            [this, buf](sock_t&) -> std::expected<std::size_t, std::error_code> {
-                std::error_code ec;
-                auto n = low_level_write(buf.data(), buf.size(), ec);
-                if (ec) return std::unexpected(ec);
-                return static_cast<std::size_t>(n);
-            }
-        );
-    }
+    // Managed overload: leases the descriptor generation synchronously and
+    // runs the whole read loop in the owning frame, so a concurrent close()
+    // can never invalidate the fd mid-operation. A logical close that wins
+    // before the report surfaces as closed/bad_file_descriptor; an explicit
+    // caller stop token surfaces as operation_canceled.
+    [[nodiscard]] IoTask<std::expected<std::size_t, std::error_code>> async_read(
+        std::span<char> buf,
+        modern::scheduler completion_scheduler,
+        std::stop_token token);
+
+    // Legacy overload: same delegation pattern as async_read.
+    [[nodiscard]] IoTask<std::expected<std::size_t, std::error_code>> async_write(
+        std::span<const char> buf);
+
+    // Managed overload: same owning-frame contract as the managed async_read.
+    [[nodiscard]] IoTask<std::expected<std::size_t, std::error_code>> async_write(
+        std::span<const char> buf,
+        modern::scheduler completion_scheduler,
+        std::stop_token token);
 
     // Ensure a valid non-blocking socket exists.
     // Creates the descriptor generation under the owner mutex; on verified

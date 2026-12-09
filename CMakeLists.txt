@@ -184,6 +184,12 @@ target_sources(net_io_async
 )
 target_link_libraries(net_io_async PUBLIC net_io modern_io_async Threads::Threads ${MODERN_RUNTIME_PUBLIC_LINK})
 target_compile_features(net_io_async PUBLIC cxx_std_23)
+# Q02 F10: deterministic test interleaving seams (registration interceptor,
+# epoll introspection) exist only in test builds. Gated on MODERN_IO_BUILD_TESTS
+# so installed/exported packages never carry the seam surface.
+if(MODERN_IO_BUILD_TESTS)
+  target_compile_definitions(net_io_async PRIVATE MODERN_IO_TEST_SEAMS=1)
+endif()
 add_module_target(net_io_async)
 add_library(modern_io::net_io_async ALIAS net_io_async)
 

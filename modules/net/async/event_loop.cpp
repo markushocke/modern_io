@@ -3,6 +3,7 @@ module;
 #include <atomic>
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <coroutine>
 #include <cstdio>
 #include <cstdlib>
@@ -118,6 +119,14 @@ void EventLoop::stop() {
             (void)::write(wakeup_fd_, &one, sizeof(one));
         }
     }
+#else
+    {
+        // running_ is already false; bump under the same lock the idle
+        // waiter checks so the blocked wait returns and run() exits.
+        std::scoped_lock lock(loop_wait_mtx_);
+        ++loop_work_version_;
+        loop_wait_cv_.notify_all();
+    }
 #endif
     if (worker_.joinable()) {
         worker_.join();
@@ -132,6 +141,14 @@ void EventLoop::wake() {
             uint64_t one = 1;
             (void)::write(wakeup_fd_, &one, sizeof(one));
         }
+    }
+#else
+    {
+        // Version bump under the same lock the idle waiter checks it with:
+        // a wake racing the wait can never be missed (no sleep-polling).
+        std::scoped_lock lock(loop_wait_mtx_);
+        ++loop_work_version_;
+        loop_wait_cv_.notify_all();
     }
 #endif
 }
@@ -254,13 +271,14 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
         || has_event(registration.events, IOEvent::Hangup);
     const bool want_write = has_event(registration.events, IOEvent::Write);
 
-    using callback_type = std::stop_callback<std::function<void()>>;
-    std::shared_ptr<callback_type> stop_callback;
-    if (registration.stop_token.stop_possible()) {
-        stop_callback = std::make_shared<callback_type>(
-            registration.stop_token,
-            std::function<void()>{[this, token] { enqueue_cancellation(token); }});
-    }
+#ifdef MODERN_IO_TEST_SEAMS
+    // Deterministic interleaving seam (test builds only): runs after the
+    // stop-token early check and fd extraction, before the waiter becomes
+    // visible. A test interceptor that calls request_stop() here lands the
+    // stop request in exactly the window the old code lost cancellations in.
+    if (registration_interceptor_)
+        registration_interceptor_(registration);
+#endif
 
     {
         // Readers and writers must be installed under ONE lock
@@ -270,6 +288,8 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
         // the freed handle and re-arm a stale epoll interest.
         std::unique_lock<std::mutex> lock(mtx_);
         auto& waiters = waiters_[fd];
+        bool inserted_read = false;
+        bool inserted_write = false;
         auto insert = [&](bool writer_queue) {
             auto& queue = writer_queue ? waiters.writers : waiters.readers;
             if (registration.resume_handle && !registration.resume_handle.done()) {
@@ -283,8 +303,10 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
                 }
                 queue.push_back({token, registration.resume_handle, registration.owner,
                                  registration.completion_scheduler, registration.operation_state, {}});
-                if (stop_callback)
-                    queue.back().cancellation_callback = stop_callback;
+                if (writer_queue)
+                    inserted_write = true;
+                else
+                    inserted_read = true;
             }
         };
         if (want_read) insert(false);
@@ -296,6 +318,26 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
         if (add_flags != 0)
             update_epoll_locked(fd, add_flags, lock);
 #endif
+        // The stop callback is constructed and attached INSIDE the same
+        // mtx_ hold, strictly AFTER the waiters are visible. If stop was
+        // requested before or during this window, the std::stop_callback
+        // constructor fires immediately; the callback only takes
+        // cancellation_mtx_ and calls wake() (never mtx_), so it cannot
+        // deadlock against this hold, and the enqueued token is guaranteed
+        // to find the waiter when the loop drains cancellations. The
+        // stop-wins side is covered by the stop_requested() early path
+        // above; this closes the lost-cancellation window between callback
+        // construction and waiter insertion.
+        if (registration.stop_token.stop_possible() && (inserted_read || inserted_write)) {
+            using callback_type = std::stop_callback<std::function<void()>>;
+            auto callback = std::make_shared<callback_type>(
+                registration.stop_token,
+                std::function<void()>{[this, token] { enqueue_cancellation(token); }});
+            if (inserted_read)
+                waiters.readers.back().cancellation_callback = callback;
+            if (inserted_write)
+                waiters.writers.back().cancellation_callback = callback;
+        }
     }
     wake();
     return token;
@@ -356,11 +398,25 @@ void EventLoop::cancel_registration(IoRegistrationToken token) {
 void EventLoop::deregister(IoRegistrationToken token) {
     if (!token)
         return;
+    // Collect matching waiters under the lock and resume them outside with
+    // `cancelled`: a dropped registration must never strand its waiter. The
+    // frame observes operation_canceled through its managed state (or the
+    // raw path resolves on the descriptor).
+    std::vector<FdWaiters::waiter> removed;
+    {
     std::scoped_lock lock(mtx_);
     for (auto it = waiters_.begin(); it != waiters_.end();) {
         auto& waiters = it->second;
-        std::erase_if(waiters.readers, [token](const auto& waiter) { return waiter.token == token; });
-        std::erase_if(waiters.writers, [token](const auto& waiter) { return waiter.token == token; });
+        auto collect = [&](auto& queue) {
+            for (auto entry = queue.begin(); entry != queue.end();) {
+                if (entry->token == token) {
+                    removed.push_back(std::move(*entry));
+                    entry = queue.erase(entry);
+                } else ++entry;
+            }
+        };
+        collect(waiters.readers);
+        collect(waiters.writers);
 #ifndef _WIN32
         uint32_t new_mask = 0;
         if (!waiters.readers.empty()) new_mask |= EPOLLIN;
@@ -387,6 +443,9 @@ void EventLoop::deregister(IoRegistrationToken token) {
 #endif
         ++it;
     }
+    }
+    for (auto& waiter : removed)
+        resume_waiter(std::move(waiter), IoCompletion::cancelled);
 }
 
 void EventLoop::deregister(int fd, IoCompletion reason) {
@@ -402,10 +461,12 @@ void EventLoop::deregister(int fd, IoCompletion reason) {
 #endif
     auto found = waiters_.find(fd);
     if (found != waiters_.end()) {
+        // Resume every waiter on this fd, stateful or raw: dropping the
+        // registrations without resuming would strand their frames.
         for (auto& waiter : found->second.readers)
-            if (waiter.operation_state) closed.push_back(std::move(waiter));
+            closed.push_back(std::move(waiter));
         for (auto& waiter : found->second.writers)
-            if (waiter.operation_state) closed.push_back(std::move(waiter));
+            closed.push_back(std::move(waiter));
         waiters_.erase(found);
     }
     }
@@ -495,8 +556,17 @@ void EventLoop::run() {
 
     finish_all();
 #else
+    // Idle wait driven by wake()/stop(): each caller bumps
+    // loop_work_version_ under loop_wait_mtx_ and notifies, and the wait
+    // predicate re-checks the version under the same lock, so a wake that
+    // lands before the wait is observed instead of slept over.
     while (running_) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        std::unique_lock<std::mutex> lock(loop_wait_mtx_);
+        const std::uint64_t observed_version = loop_work_version_;
+        loop_wait_cv_.wait(lock, [this, observed_version] {
+            return !running_.load(std::memory_order_acquire)
+                || loop_work_version_ != observed_version;
+        });
     }
     finish_all();
 #endif
@@ -526,7 +596,7 @@ void EventLoop::process_epoll_event(std::uint64_t identity, uint32_t revents) {
 #endif
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(MODERN_IO_TEST_SEAMS)
 void EventLoop::inject_epoll_event_for_test(std::uint64_t identity, uint32_t revents) {
     process_epoll_event(identity, revents);
 }
@@ -537,6 +607,12 @@ std::uint64_t EventLoop::epoll_identity_for_test(int fd) {
     if (record == waiters_.end())
         return 0;
     return record->second.epoll_identity;
+}
+#endif
+
+#ifdef MODERN_IO_TEST_SEAMS
+void EventLoop::set_registration_interceptor(std::function<void(const IoRegistration&)> interceptor) {
+    registration_interceptor_ = std::move(interceptor);
 }
 #endif
 

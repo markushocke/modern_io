@@ -140,6 +140,11 @@ public:
             bool& connected;
             sockaddr_storage& peer;
             socklen_t& peer_len;
+            // Managed operation state: the reactor resumes this frame only
+            // through the arming/armed/terminal protocol, so a completion
+            // landing during registration cannot resume a frame that has
+            // not suspended yet.
+            std::shared_ptr<IoOperationState> state_;
 
             bool await_ready() {
                 // create the socket if needed
@@ -175,12 +180,37 @@ public:
                 return false;
             }
 
-            void await_suspend(std::coroutine_handle<> h) {
+            // Returns false when a completion was already published before
+            // this suspension armed the state: the coroutine then continues
+            // inline and await_resume() observes the terminal reason instead
+            // of suspending on a lost race.
+            bool await_suspend(std::coroutine_handle<> h) {
                 // Bei UDP connected nach erfolgreichem connect sofort resumieren
-                self->event_loop().register_io(make_io_registration(fd, IOEvent::Write, h));
+                state_ = std::make_shared<IoOperationState>();
+                self->event_loop().register_io(
+                    make_io_registration(fd, IOEvent::Write, h,
+                                         std::shared_ptr<void>{}, state_));
+                return state_->arm();
             }
 
             std::expected<void, std::error_code> await_resume() {
+                // A terminal managed reason (cancel / shutdown / fd closed
+                // under us) wins over the descriptor probe: never touch the
+                // (possibly invalid) fd after close.
+                if (state_) {
+                    switch (state_->completion()) {
+                        case IoCompletion::cancelled:
+                        case IoCompletion::reactor_shutdown:
+                            return std::unexpected(
+                                std::make_error_code(std::errc::operation_canceled));
+                        case IoCompletion::closed:
+                            return std::unexpected(
+                                std::make_error_code(std::errc::bad_file_descriptor));
+                        case IoCompletion::ready:
+                        case IoCompletion::pending:
+                            break;
+                    }
+                }
 #ifdef _WIN32
                 int err = 0;
                 int len = sizeof(err);

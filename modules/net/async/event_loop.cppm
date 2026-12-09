@@ -1,6 +1,8 @@
 module;
 
 #include <coroutine>
+#include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -107,8 +109,11 @@ public:
     [[nodiscard]] bool diagnostics_enabled(IoLogLevel level) const noexcept override;
     void log(IoLogLevel level, std::string_view message) const noexcept override;
 
-#ifndef _WIN32
+#if !defined(_WIN32) && defined(MODERN_IO_TEST_SEAMS)
     // ---- Test-only seams (not part of the production API) -------------
+    // Compiled only into test builds (CMake defines MODERN_IO_TEST_SEAMS
+    // for the reactor target when BUILD_TESTING is on); production builds
+    // do not export these symbols at all.
     // Deliver one synthetic epoll event through the same identity
     // resolution and dispatch path run() uses, so stale-identity
     // behavior can be tested deterministically without loop timing.
@@ -117,6 +122,15 @@ public:
     // Current epoll ADD identity for fd (0 when not registered).
     // Non-const: identity bookkeeping is mtx_-guarded.
     std::uint64_t epoll_identity_for_test(int fd);
+#endif
+
+#ifdef MODERN_IO_TEST_SEAMS
+    // Deterministic interleaving seam for register_io: invoked (when set)
+    // after the stop-token early check and fd extraction, BEFORE the waiter
+    // is registered. Lets a test request stop() at exactly the window in
+    // which a cancellation could otherwise be lost between stop-callback
+    // construction and waiter visibility. Not a production API.
+    void set_registration_interceptor(std::function<void(const IoRegistration&)> interceptor);
 #endif
 
     ~EventLoop();
@@ -169,12 +183,23 @@ private:
     int wakeup_fd_{-1};
 #else
     // Windows: HANDLE IOCP etc. (TODO)
+    // Event-driven idle wait for run(): wake() and stop() bump the version
+    // and notify loop_wait_cv_ so the loop never sleep-polls. The version
+    // counter is guarded by loop_wait_mtx_ (bumped under the same lock the
+    // waiter checks it with), so no wake can be missed.
+    std::mutex loop_wait_mtx_;
+    std::condition_variable loop_wait_cv_;
+    std::uint64_t loop_work_version_{0};
 #endif
     std::thread worker_;
     std::atomic<bool> wake_pending_{false};
     std::atomic<std::uint64_t> next_registration_{1};
     std::mutex cancellation_mtx_;
     std::vector<IoRegistrationToken> pending_cancellations_;
+#ifdef MODERN_IO_TEST_SEAMS
+    // Set once before use; only read by register_io. Test builds only.
+    std::function<void(const IoRegistration&)> registration_interceptor_;
+#endif
 #ifndef _WIN32
     // Monotonic source of epoll event identities; must never yield the
     // reserved wakeup identity. Guarded by mtx_.

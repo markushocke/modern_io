@@ -5,6 +5,7 @@ import modern.runtime;
 #include <expected>
 #include <system_error>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <stop_token>
 #include <gtest/gtest.h>
@@ -44,18 +45,30 @@ TEST(EventLoopTest, WakeDoesNotCrash) {
     loop.stop();
 }
 
-// Q02.5: bounded yield-based spin wait replacing sleep-as-synchronization.
-// Resume flags are written by the reactor thread and observed here; a sleep
-// window is not a happens-before guarantee, an acquire-load loop is.
+// Q02.5: condition-variable-based cross-thread wait replacing the yield
+// spin (and any sleep-as-synchronization). Flag publishers call
+// publish_resume_flag() after storing the flag; the notify happens under
+// resume_flag_mtx while waiters check their predicate under the same lock,
+// so a wake that lands before the wait is never lost. The deadline only
+// bounds a failed test, it is not part of the handshake.
+std::mutex resume_flag_mtx;
+std::condition_variable resume_flag_cv;
+
+void publish_resume_flag() {
+    std::lock_guard<std::mutex> lock(resume_flag_mtx);
+    resume_flag_cv.notify_all();
+}
+
 template <class Pred>
 bool wait_for_flag(Pred &&pred,
                    std::chrono::milliseconds timeout = std::chrono::milliseconds(2000)) {
     const auto deadline = std::chrono::steady_clock::now() + timeout;
+    std::unique_lock<std::mutex> lock(resume_flag_mtx);
     while (!pred()) {
-        if (std::chrono::steady_clock::now() >= deadline) {
+        if (resume_flag_cv.wait_until(lock, deadline) == std::cv_status::timeout
+            && !pred()) {
             return false;
         }
-        std::this_thread::yield();
     }
     return true;
 }
@@ -73,7 +86,7 @@ struct SimpleAwaitable {
         // register with event loop using provided handle
         EventLoop::instance().register_read(-1, h, {});
     }
-    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); publish_resume_flag(); }
 };
 
 struct SimpleTask {
@@ -134,7 +147,7 @@ struct FdAwaitable {
         // Tests do not require an external keepalive owner token.
         EventLoop::instance().register_read(fd, h, {});
     }
-    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); publish_resume_flag(); }
 };
 
 SimpleTask test_pipe_reader(int fd, std::atomic<bool> &out_flag) {
@@ -151,7 +164,7 @@ struct IoRegistrationAwaitable {
     void await_suspend(std::coroutine_handle<> h) noexcept {
         loop.register_io(make_io_registration(fd, events, h));
     }
-    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
+    void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); publish_resume_flag(); }
 };
 
 SimpleTask test_io_registration(modern::net::EventLoop& loop, int fd, modern::net::IOEvent events, std::atomic<bool>& out_flag) {
@@ -270,7 +283,7 @@ TEST(EventLoopTest, DuplicateRegisterIgnored) {
             // second registration should be ignored by EventLoop
             EventLoop::instance().register_read(fd, h, {});
         }
-        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
+        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); publish_resume_flag(); }
     };
 
     auto test_double_register = [&](int fd, std::atomic<bool> &out_flag) -> SimpleTask {
@@ -368,38 +381,81 @@ TEST(EventLoopTest, ThreadsafetyWakeAndRegister) {
 #endif
 
 #ifndef _WIN32
-// If we deregister an FD before it becomes readable, the waiter must not be resumed.
-TEST(EventLoopTest, DeregisterPreventsResume) {
+// F3 contract: deregister(fd) must never strand a parked waiter. The removed
+// waiters are resumed exactly once with the default `closed` reason while the
+// descriptor is still open; the frame observes the terminal state through its
+// own descriptor resolution, and later data must not revive the removed
+// waiter.
+struct DeregisterProbe {
+    int fd;
+    std::atomic<int>& resumes;
+    std::atomic<int>& probe_errno;
+    bool await_ready() noexcept { return false; }
+    void await_suspend(std::coroutine_handle<> h) noexcept {
+        EventLoop::instance().register_read(fd, h, {});
+    }
+    void await_resume() noexcept {
+        resumes.fetch_add(1, std::memory_order_release);
+        // The resume must be terminal for this registration (not a
+        // data-driven ready): a nonblocking read on the still-open,
+        // data-free descriptor sees EAGAIN -- no byte, no EBADF.
+        char b;
+        const ssize_t n = ::read(fd, &b, 1);
+        probe_errno.store(n < 0 ? errno : 0, std::memory_order_release);
+        publish_resume_flag();
+    }
+};
+
+SimpleTask test_deregister_probe(int fd, std::atomic<int>& resumes,
+                                 std::atomic<int>& probe_errno) {
+    co_await DeregisterProbe{fd, resumes, probe_errno};
+}
+
+TEST(EventLoopTest, DeregisterResumesParkedWaiterExactlyOnce) {
     int fds[2];
     ASSERT_EQ(pipe(fds), 0);
     int r = fds[0];
     int w = fds[1];
+    ASSERT_EQ(fcntl(r, F_SETFL, O_NONBLOCK), 0);
 
     auto &loop = EventLoop::instance();
     loop.start();
 
-    std::atomic<bool> resumed{false};
-    auto task = test_pipe_reader(r, resumed);
+    std::atomic<int> resumes{0};
+    std::atomic<int> probe_errno{0};
+    // The coroutine starts eagerly; after this line the registration is
+    // installed and the frame is suspended.
+    auto task = test_deregister_probe(r, resumes, probe_errno);
 
-    // remove registration before making fd readable
+    // remove the registration before making the fd readable
     EventLoop::instance().deregister(r);
 
-    const char b = 'y';
-    ssize_t nw = write(w, &b, 1);
-    EXPECT_EQ(nw, 1);
+    // The removed waiter is resumed exactly once -- it is never stranded.
+    ASSERT_TRUE(wait_for_flag([&] { return resumes.load(std::memory_order_acquire) == 1; }));
+    // The resume happened while the descriptor was still open and carried no
+    // data: the frame's own nonblocking read observed EAGAIN.
+    EXPECT_EQ(probe_errno.load(std::memory_order_acquire), EAGAIN);
 
-    // grace window for the (incorrect) resume that must NOT happen; this is
-    // a negative assertion, not synchronization on a flag
+    // later data must not revive the removed waiter
+    const char b = 'y';
+    ASSERT_EQ(write(w, &b, 1), 1);
+
+    // Bounded window for the negative assertion only: no epoll interest on r
+    // remains after deregistration, so a second resume cannot be triggered
+    // legitimately. This is not synchronization on progress.
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
     loop.stop();
 
     close(r); close(w);
 
-    EXPECT_FALSE(resumed.load(std::memory_order_acquire));
+    EXPECT_EQ(resumes.load(std::memory_order_acquire), 1);
 }
 
-TEST(EventLoopTest, RegistrationTokenRemovesOnlyItsWaiter) {
+// F3 contract: deregister(token) resumes exactly the waiters matching that
+// registration token, once, with `cancelled`; waiters of other registrations
+// on the same fd are unaffected and still complete on data.
+TEST(EventLoopTest, DeregisterTokenResumesOnlyItsWaiter) {
     int fds[2];
     ASSERT_EQ(pipe(fds), 0);
     modern::net::EventLoop loop;
@@ -409,40 +465,51 @@ TEST(EventLoopTest, RegistrationTokenRemovesOnlyItsWaiter) {
         modern::net::EventLoop& loop;
         int fd;
         modern::net::IoRegistrationToken& token;
-        std::atomic<bool>& resumed;
+        std::atomic<int>& resumes;
         bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> handle) {
             token = loop.register_io(make_io_registration(fd, modern::net::IOEvent::Read, handle));
         }
-        void await_resume() noexcept { resumed.store(true, std::memory_order_release); }
+        void await_resume() noexcept { resumes.fetch_add(1, std::memory_order_release); publish_resume_flag(); }
     };
 
     auto wait = [](modern::net::EventLoop& loop, int fd,
-                   modern::net::IoRegistrationToken& token, std::atomic<bool>& resumed) -> SimpleTask {
-        co_await TokenAwaitable{loop, fd, token, resumed};
+                   modern::net::IoRegistrationToken& token, std::atomic<int>& resumes) -> SimpleTask {
+        co_await TokenAwaitable{loop, fd, token, resumes};
     };
 
     modern::net::IoRegistrationToken first_token;
     modern::net::IoRegistrationToken second_token;
-    std::atomic<bool> first_resumed{false};
-    std::atomic<bool> second_resumed{false};
-    auto first = wait(loop, fds[0], first_token, first_resumed);
-    auto second = wait(loop, fds[0], second_token, second_resumed);
+    std::atomic<int> first_resumes{0};
+    std::atomic<int> second_resumes{0};
+    auto first = wait(loop, fds[0], first_token, first_resumes);
+    auto second = wait(loop, fds[0], second_token, second_resumes);
     ASSERT_TRUE(static_cast<bool>(first_token));
     ASSERT_TRUE(static_cast<bool>(second_token));
     ASSERT_NE(first_token.value, second_token.value);
 
+    // Removing the first token resumes its waiter exactly once; the second
+    // registration is untouched (no data has been written yet, so its waiter
+    // cannot legitimately have resumed).
     loop.deregister(first_token);
+    ASSERT_TRUE(wait_for_flag([&] { return first_resumes.load(std::memory_order_acquire) == 1; }));
+    EXPECT_EQ(second_resumes.load(std::memory_order_acquire), 0);
+
+    // The surviving waiter completes normally on data.
     const char byte = 't';
     ASSERT_EQ(write(fds[1], &byte, 1), 1);
-    // the still-registered second waiter must resume on the data
-    ASSERT_TRUE(wait_for_flag([&] { return second_resumed.load(std::memory_order_acquire); }));
+    ASSERT_TRUE(wait_for_flag([&] { return second_resumes.load(std::memory_order_acquire) == 1; }));
+
+    // Bounded window for the negative assertion only: the removed token's
+    // waiter cannot be resumed again by a later data delivery.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
     loop.stop();
 
     close(fds[0]);
     close(fds[1]);
-    EXPECT_FALSE(first_resumed.load(std::memory_order_acquire));
-    EXPECT_TRUE(second_resumed.load(std::memory_order_acquire));
+    EXPECT_EQ(first_resumes.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(second_resumes.load(std::memory_order_acquire), 1);
 }
 
 TEST(EventLoopTest, CancellationResumesOnInjectedSchedulerExactlyOnce) {
@@ -498,7 +565,7 @@ TEST(EventLoopTest, StopResumesPendingReaderAndWriter) {
         int fd; std::atomic<bool> &resumed_flag;
         bool await_ready() noexcept { return false; }
         void await_suspend(std::coroutine_handle<> h) noexcept { EventLoop::instance().register_write(fd, h, {}); }
-        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); }
+        void await_resume() noexcept { resumed_flag.store(true, std::memory_order_release); publish_resume_flag(); }
     };
 
     auto test_pipe_writer = [&](int fd, std::atomic<bool> &out_flag) -> SimpleTask {
@@ -585,6 +652,60 @@ TEST(EventLoopTest, AlreadyCancelledWaitNeverSuspends) {
     close(fds[0]);
     close(fds[1]);
 }
+
+// Q02 F1 regression: force the previously-lost interleaving with the
+// test-only registration interceptor (MODERN_IO_TEST_SEAMS): request stop
+// after register_io's stop-token early check but before the waiter becomes
+// visible. The stop callback is attached after waiter insertion inside the
+// same mtx_ hold; for an already-stopped token the std::stop_callback
+// constructor fires immediately, so the enqueued cancellation is drained
+// only after the waiter is visible and resumes it exactly once. A lost
+// cancellation would hang this wait and fail the bounded deadline.
+#ifndef _WIN32
+TEST(EventLoopTest, StopDuringRegistrationWindowResumesCancelledExactlyOnce) {
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    modern::net::EventLoop loop;
+    std::stop_source stop;
+    std::atomic<int> resumes{0};
+    std::atomic<bool> intercepted{false};
+    loop.start();
+
+    loop.set_registration_interceptor([&](const modern::net::IoRegistration&) {
+        if (!intercepted.exchange(true))
+            stop.request_stop();
+    });
+
+    struct StopAwaitable {
+        modern::net::EventLoop& loop;
+        int fd;
+        std::stop_token token;
+        std::atomic<int>& resumes;
+        bool await_ready() noexcept { return false; }
+        void await_suspend(std::coroutine_handle<> handle) {
+            auto registration = modern::net::make_io_registration(
+                fd, modern::net::IOEvent::Read, handle);
+            registration.stop_token = token;
+            loop.register_io(registration);
+        }
+        void await_resume() noexcept { resumes.fetch_add(1, std::memory_order_release); publish_resume_flag(); }
+    };
+
+    auto wait = [](modern::net::EventLoop& loop, int fd, std::stop_token token,
+                   std::atomic<int>& resumes) -> SimpleTask {
+        co_await StopAwaitable{loop, fd, token, resumes};
+    };
+
+    auto pending = wait(loop, fds[0], stop.get_token(), resumes);
+    ASSERT_TRUE(wait_for_flag([&] { return resumes.load(std::memory_order_acquire) == 1; }));
+
+    // The interceptor must not fire for any later registration in this test.
+    loop.set_registration_interceptor(nullptr);
+    loop.stop();
+    close(fds[0]);
+    close(fds[1]);
+}
+#endif
 
 // Q02.3 (b): an invalid descriptor completes terminally with
 // bad_file_descriptor before any suspension.

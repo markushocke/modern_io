@@ -16,6 +16,7 @@
 #include <chrono>
 #include <memory_resource>
 #include <fcntl.h>
+#include <poll.h>
 #include <stop_token>
 #include <vector>
 #include <cerrno>
@@ -508,17 +509,108 @@ TEST(AsyncTcpTest, AcceptBeforeStartRejectsWithBadFileDescriptor) {
 
 namespace {
 
-// TEST-NET-1 (RFC 5737) address that blackholes traffic: a connect() to it
-// stays EINPROGRESS long enough for a test to observe a parked operation.
-void make_blackhole_addr(const char* ip, std::uint16_t port,
-                         sockaddr_storage& out, socklen_t& out_len) {
-    sockaddr_in sin{};
-    sin.sin_family = AF_INET;
-    ::inet_pton(AF_INET, ip, &sin.sin_addr);
-    sin.sin_port = ::htons(port);
-    std::memcpy(&out, &sin, sizeof(sin));
-    out_len = static_cast<socklen_t>(sizeof(sin));
-}
+// F8: deterministic, fully local replacement for an external blackhole
+// address. A loopback listener with backlog 0 plus one filler connection that
+// completes the three-way handshake (poll-synchronized on the writable edge,
+// no sleeps) saturates the accept queue. On Linux the kernel then stops
+// completing new connections (SYNs are dropped), so a connect() to the
+// listener stays EINPROGRESS in SYN_SENT and never becomes writable — the
+// exact parked-interleaving precondition a regression test needs, without
+// reaching an external network.
+class ParkedConnectFixture {
+public:
+    ParkedConnectFixture() = default;
+    ParkedConnectFixture(const ParkedConnectFixture&) = delete;
+    ParkedConnectFixture& operator=(const ParkedConnectFixture&) = delete;
+    ~ParkedConnectFixture() {
+        for (int fd : fillers_) {
+            ::close(fd);
+        }
+        if (listener_ >= 0) {
+            ::close(listener_);
+        }
+    }
+
+    // Arms the listener and the queue-saturating filler. Returns false when
+    // any setup step fails or the filler did not reach ESTABLISHED within
+    // the bounded poll window; callers must treat false as a test failure.
+    bool arm() {
+        listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (listener_ < 0) return false;
+        const int one = 1;
+        ::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        if (::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr) != 1) return false;
+        sin.sin_port = 0;
+        if (::bind(listener_, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) < 0) {
+            return false;
+        }
+        socklen_t len = sizeof(sin);
+        if (::getsockname(listener_, reinterpret_cast<sockaddr*>(&sin), &len) < 0) {
+            return false;
+        }
+        // backlog 0: one completed handshake fills the accept queue.
+        if (::listen(listener_, 0) < 0) return false;
+
+        const int filler = nonblocking_loopback_connect(sin.sin_port);
+        if (filler < 0) return false;
+        pollfd pfd{filler, POLLOUT, 0};
+        if (::poll(&pfd, 1, 2000) != 1) {
+            ::close(filler);
+            return false;
+        }
+        int so_error = -1;
+        socklen_t err_len = sizeof(so_error);
+        if (::getsockopt(filler, SOL_SOCKET, SO_ERROR, &so_error, &err_len) < 0 ||
+            so_error != 0) {
+            ::close(filler);
+            return false;
+        }
+        fillers_.push_back(filler);
+
+        sockaddr_in target{};
+        target.sin_family = AF_INET;
+        target.sin_addr.s_addr = sin.sin_addr.s_addr;
+        target.sin_port = sin.sin_port;
+        std::memcpy(&addr_, &target, sizeof(target));
+        addr_len_ = static_cast<socklen_t>(sizeof(target));
+        return true;
+    }
+
+    [[nodiscard]] const sockaddr_storage& addr() const noexcept { return addr_; }
+    [[nodiscard]] socklen_t addr_len() const noexcept { return addr_len_; }
+
+private:
+    static int nonblocking_loopback_connect(std::uint16_t port) {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) return -1;
+        const int flags = ::fcntl(fd, F_GETFL, 0);
+        if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+            ::close(fd);
+            return -1;
+        }
+        sockaddr_in sin{};
+        sin.sin_family = AF_INET;
+        if (::inet_pton(AF_INET, "127.0.0.1", &sin.sin_addr) != 1) {
+            ::close(fd);
+            return -1;
+        }
+        sin.sin_port = port;
+        if (::connect(fd, reinterpret_cast<const sockaddr*>(&sin), sizeof(sin)) == 0) {
+            // Already completed; still a valid queue occupant.
+            return fd;
+        }
+        if (errno == EINPROGRESS) return fd;
+        ::close(fd);
+        return -1;
+    }
+
+    int listener_ = -1;
+    std::vector<int> fillers_;
+    sockaddr_storage addr_{};
+    socklen_t addr_len_ = 0;
+};
 
 // Fill this socket's send buffer so a ::send() reports EAGAIN (the peer's
 // receive window bounds AF_UNIX flow control, hence both sides are sized).
@@ -686,15 +778,16 @@ TEST(AsyncTcpTest, CloseResumesBlockedManagedConnectWithTerminalError) {
     net_io::EventLoop& loop = net_io::EventLoop::instance();
     loop.start();
 
-    sockaddr_storage addr{};
-    socklen_t addr_len = 0;
-    make_blackhole_addr("192.0.2.1", 9, addr, addr_len);
+    // F8: a locally parked connect (saturated accept queue, no external
+    // address) provides the deterministic precondition for this race.
+    ParkedConnectFixture fixture;
+    ASSERT_TRUE(fixture.arm()) << "failed to arm the parked-connect fixture";
     modern::net::AsyncTcpSocket client;
     std::stop_source source;
 
-    auto pending = client.async_connect(addr, addr_len, modern::inline_scheduler(),
-                                        source.get_token());
-    ASSERT_FALSE(pending.ready()) << "expected connect to park on the blackhole address";
+    auto pending = client.async_connect(fixture.addr(), fixture.addr_len(),
+                                        modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected connect to park in SYN_SENT";
 
     client.close();
     auto result = pending.get();
@@ -713,15 +806,14 @@ TEST(AsyncTcpTest, CallerStopResumesBlockedConnectWithOperationCanceled) {
     net_io::EventLoop& loop = net_io::EventLoop::instance();
     loop.start();
 
-    sockaddr_storage addr{};
-    socklen_t addr_len = 0;
-    make_blackhole_addr("192.0.2.1", 9, addr, addr_len);
+    ParkedConnectFixture fixture;
+    ASSERT_TRUE(fixture.arm()) << "failed to arm the parked-connect fixture";
     modern::net::AsyncTcpSocket client;
     std::stop_source source;
 
-    auto pending = client.async_connect(addr, addr_len, modern::inline_scheduler(),
-                                        source.get_token());
-    ASSERT_FALSE(pending.ready()) << "expected connect to park on the blackhole address";
+    auto pending = client.async_connect(fixture.addr(), fixture.addr_len(),
+                                        modern::inline_scheduler(), source.get_token());
+    ASSERT_FALSE(pending.ready()) << "expected connect to park in SYN_SENT";
 
     source.request_stop();
     auto result = pending.get();
@@ -781,16 +873,33 @@ TEST(AsyncTcpTest, FdReuseAfterManagedOpFrameDrain) {
     }
     EXPECT_TRUE(reused) << "stale fd number was not reclaimed within 256 allocations";
 
-    // End-to-end on a guaranteed-distinct socketpair: fd-ctor client on
-    // sv2[0], peer writes, managed read returns the bytes; managed write to
-    // the peer also succeeds. The replacement descriptor sees no stale
-    // registrations or completions.
-    int sv2[2] = {-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, sv2), 0);
-    ASSERT_NE(sv2[0], stale_fd);
+    // End-to-end on EXACTLY the reclaimed descriptor: a blocking loopback
+    // connection on stale_fd proves the kernel handed that number out again,
+    // then a replacement AsyncTcpSocket performs managed read/write I/O on
+    // the same fd while the peer verifies both directions. The replacement
+    // must see no stale registrations or completions. No dup2 anywhere.
+    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(listener, 0);
+    sockaddr_in listen_addr{};
+    listen_addr.sin_family = AF_INET;
+    ASSERT_EQ(::inet_pton(AF_INET, "127.0.0.1", &listen_addr.sin_addr), 1);
+    listen_addr.sin_port = 0;
+    ASSERT_EQ(::bind(listener, reinterpret_cast<const sockaddr*>(&listen_addr),
+                     sizeof(listen_addr)), 0);
+    socklen_t listen_len = sizeof(listen_addr);
+    ASSERT_EQ(::getsockname(listener, reinterpret_cast<sockaddr*>(&listen_addr),
+                            &listen_len), 0);
+    ASSERT_EQ(::listen(listener, 1), 0);
+
+    ASSERT_EQ(::connect(stale_fd, reinterpret_cast<const sockaddr*>(&listen_addr),
+                        sizeof(listen_addr)), 0)
+        << "blocking loopback connect on the reclaimed fd failed";
+    const int peer = ::accept(listener, nullptr, nullptr);
+    ASSERT_GE(peer, 0);
+
     {
-        modern::net::AsyncTcpSocket replacement(sv2[0], false, loop);
-        ASSERT_EQ(::send(sv2[1], "hello", 5, 0), 5);
+        modern::net::AsyncTcpSocket replacement(stale_fd, false, loop);
+        ASSERT_EQ(::send(peer, "hello", 5, 0), 5);
         std::stop_source source;
         std::array<char, 16> buf{};
         auto read_pending = replacement.async_read(std::span<char>(buf.data(), buf.size()),
@@ -811,12 +920,22 @@ TEST(AsyncTcpTest, FdReuseAfterManagedOpFrameDrain) {
         ASSERT_TRUE(write_result.has_value());
         EXPECT_EQ(*write_result, sizeof(msg));
     }
+    // Scope exit ran the replacement's destructor: close() detached and the
+    // generation physically closed stale_fd exactly once.
+
+    char ack[16]{};
+    const auto ack_len = ::recv(peer, ack, sizeof(ack), 0);
+    ASSERT_EQ(ack_len, 4) << "peer should receive the managed write";
+    EXPECT_EQ(std::string(ack, 4), std::string("bye", 4));
 
     for (int fd : held) {
-        ::close(fd);
+        if (fd != stale_fd) {
+            ::close(fd);
+        }
     }
+    ::close(peer);
+    ::close(listener);
     ::close(sv[1]);
-    ::close(sv2[1]);
     loop.stop();
 }
 

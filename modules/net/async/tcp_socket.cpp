@@ -3,6 +3,7 @@ module;
 #include <coroutine>
 #include <expected>
 #include <memory>
+#include <new>
 #include <span>
 #include <system_error>
 #include <type_traits>
@@ -55,7 +56,13 @@ AsyncTcpSocket::AsyncTcpSocket(
             close_raw_descriptor(fd);
             return;
         }
-        generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
+        try {
+            generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
+        } catch (const std::bad_alloc&) {
+            // Ownership transfer failed: no generation exists to own the
+            // descriptor, so close the raw fd here exactly once.
+            close_raw_descriptor(fd);
+        }
     }
 }
 
@@ -70,7 +77,13 @@ AsyncTcpSocket::AsyncTcpSocket(
             close_raw_descriptor(fd);
             return;
         }
-        generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
+        try {
+            generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
+        } catch (const std::bad_alloc&) {
+            // Ownership transfer failed: no generation exists to own the
+            // descriptor, so close the raw fd here exactly once.
+            close_raw_descriptor(fd);
+        }
     }
 }
 
@@ -169,27 +182,44 @@ std::expected<std::size_t, std::error_code> AsyncTcpSocket::write_some(std::span
     return static_cast<std::size_t>(n);
 }
 
-bool AsyncTcpSocket::ensure_socket(int family) {
-    // Creation runs under the owner mutex: only short setup syscalls happen
-    // here, never a co_await or user code. A racing closer cannot detach a
-    // generation mid-creation because detaching also requires this mutex.
+// F4: descriptor creation and lease acquisition are one linearizable
+// operation. The create-if-missing step and the lease hand-out run inside a
+// single owner-mutex hold, so a racing close() cannot detach the generation
+// between them. Only short setup syscalls run here — never a co_await, a
+// reactor registration, or user code.
+std::shared_ptr<TcpDescriptorGeneration>
+AsyncTcpSocket::ensure_and_lease_socket(int family) {
     std::scoped_lock lock(owner_mutex_);
-    if (generation_) return true;
+    if (!generation_) {
 #ifdef _WIN32
-    detail::ensure_wsa();
+        detail::ensure_wsa();
 #endif
-    sock_t fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
-    if (fd == invalid_socket) return false;
-    set_socket_option(fd, SocketOption::ReuseAddr, 1);
-    if (!set_verified_nonblocking(fd)) {
-        // Failure to reach a verified nonblocking state is a real error:
-        // close the raw descriptor exactly once and report failure instead
-        // of parking a blocking descriptor in the reactor.
-        close_raw_descriptor(fd);
-        return false;
+        sock_t fd = ::socket(family, SOCK_STREAM, IPPROTO_TCP);
+        if (fd == invalid_socket) return nullptr;
+        set_socket_option(fd, SocketOption::ReuseAddr, 1);
+        if (!set_verified_nonblocking(fd)) {
+            // Failure to reach a verified nonblocking state is a real error:
+            // close the raw descriptor exactly once and report failure instead
+            // of parking a blocking descriptor in the reactor.
+            close_raw_descriptor(fd);
+            return nullptr;
+        }
+        try {
+            generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
+        } catch (const std::bad_alloc&) {
+            // F5: the ownership transfer failed, so no generation exists to
+            // own the descriptor; close the raw fd here exactly once.
+            close_raw_descriptor(fd);
+            return nullptr;
+        }
     }
-    generation_ = std::make_shared<TcpDescriptorGeneration>(fd);
-    return true;
+    return generation_;
+}
+
+bool AsyncTcpSocket::ensure_socket(int family) {
+    // Creation runs under the owner mutex via the combined create+lease
+    // operation; the lease is only used here to observe success.
+    return ensure_and_lease_socket(family) != nullptr;
 }
 
 namespace {
@@ -350,12 +380,14 @@ AsyncTcpSocket::async_connect(
     setup.addr_len = len;
     if (token.stop_requested()) {
         setup.early_result = std::unexpected(std::make_error_code(std::errc::operation_canceled));
-    } else if (!ensure_socket(addr.ss_family)) {
-        setup.early_result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
     } else {
-        setup.gen = lease_generation();
+        // F4: creation and lease are one owner-mutex-held operation, so a
+        // successful creation always yields a usable lease — there is no
+        // window in which a racing close() could detach the generation
+        // between the create and the lease hand-out.
+        setup.gen = ensure_and_lease_socket(addr.ss_family);
         if (!setup.gen)
-            setup.early_result = std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+            setup.early_result = std::unexpected(std::make_error_code(std::errc::not_enough_memory));
     }
     return connect_task(*loop_, std::move(setup), completion_scheduler, token);
 }

@@ -6,6 +6,7 @@ module;
 #include <functional>
 #include <coroutine>
 #include <expected>
+#include <new>
 #include <sstream>
 #include <array>
 #include <stop_token>
@@ -90,7 +91,14 @@ std::expected<void, std::error_code> AsyncTcpServer::start(const TcpEndpoint& ep
             close_raw_descriptor(fd);
             return std::unexpected(ec);
         }
-        gen = std::make_shared<TcpDescriptorGeneration>(fd);
+        try {
+            gen = std::make_shared<TcpDescriptorGeneration>(fd);
+        } catch (const std::bad_alloc&) {
+            // F5: the ownership transfer failed, so no generation exists to
+            // own the descriptor; close the raw fd here exactly once.
+            close_raw_descriptor(fd);
+            return std::unexpected(std::make_error_code(std::errc::not_enough_memory));
+        }
         generation_ = gen;
     }
     if (loop_->diagnostics_enabled(IoLogLevel::debug)) {

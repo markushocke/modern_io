@@ -302,9 +302,13 @@ export namespace modern::net
     public:
       virtual ~EventReactor() = default;
       [[nodiscard]] virtual IoRegistrationToken register_io(const IoRegistration& registration) = 0;
+      // Drop one registration. The matching waiter is resumed exactly once
+      // with `cancelled` (mapped to operation_canceled); a dropped
+      // registration never strands its coroutine frame.
       virtual void deregister(IoRegistrationToken token) = 0;
-      // Remove all registrations for fd, resuming stateful waiters with
-      // `reason` (default: closed -> bad_file_descriptor for logical close;
+      // Remove all registrations for fd and resume EVERY waiter on it with
+      // `reason` — stateful and raw waiters alike, never stranded
+      // (default: closed -> bad_file_descriptor for logical close;
       // an explicit caller stop passes cancelled -> operation_canceled).
       virtual void deregister(int fd, IoCompletion reason = IoCompletion::closed) = 0;
       [[nodiscard]] virtual bool diagnostics_enabled(IoLogLevel) const noexcept { return false; }
@@ -334,6 +338,27 @@ export namespace modern::net
         {},
         {},
         {}
+      };
+    }
+
+    // Stateful variant: attaches the managed IoOperationState so the
+    // reactor resumes the coroutine only through the state protocol.
+    template<typename Handle>
+    requires std::convertible_to<Handle, NativeIoHandleType>
+    [[nodiscard]] inline IoRegistration make_io_registration(
+      Handle handle,
+      IOEvent events,
+      std::coroutine_handle<> resume_handle,
+      std::shared_ptr<void> owner,
+      std::shared_ptr<IoOperationState> operation_state) {
+      return IoRegistration{
+        static_cast<NativeIoHandleType>(handle),
+        events,
+        resume_handle,
+        std::move(owner),
+        {},
+        {},
+        std::move(operation_state)
       };
     }
 

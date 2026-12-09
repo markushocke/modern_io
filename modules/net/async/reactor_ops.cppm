@@ -191,6 +191,21 @@ export namespace modern::net {
                 make_io_registration(std::forward<Fd>(fd), events_, h, std::move(owner)));
         }
 
+        // Stateful registration for GenericAwaiterImpl: attaches the
+        // IoOperationState so the reactor resumes the coroutine only
+        // through the state's armed->terminal protocol. A completion
+        // landing during arming is observed inline by the awaiter when
+        // arm() fails instead of resuming a frame that has not suspended.
+        template<typename Fd>
+        [[nodiscard]] IoRegistrationToken register_stateful(
+            Fd&& fd, std::coroutine_handle<> h,
+            std::shared_ptr<void> owner,
+            std::shared_ptr<IoOperationState> state) {
+            return loop_.register_io(
+                make_io_registration(std::forward<Fd>(fd), events_, h,
+                                     std::move(owner), std::move(state)));
+        }
+
         void deregister(IoRegistrationToken token) { loop_.deregister(token); }
     };
 

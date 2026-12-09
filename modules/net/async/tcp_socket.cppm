@@ -164,6 +164,15 @@ private:
     // until the last lease drops.
     [[nodiscard]] std::shared_ptr<TcpDescriptorGeneration> lease_generation() const;
 
+    // F4: create-if-missing plus lease acquisition as ONE owner-mutex-held
+    // operation, so a racing close() cannot detach the generation between
+    // creation and lease hand-out. Returns null on failure (creation error,
+    // nonblocking-setup failure, or bad_alloc during ownership transfer —
+    // the raw descriptor is closed exactly once on every failure path).
+    // Only short setup syscalls run under the lock; never a co_await,
+    // reactor registration, or user code.
+    [[nodiscard]] std::shared_ptr<TcpDescriptorGeneration> ensure_and_lease_socket(int family);
+
     EventReactor* loop_;
     std::shared_ptr<modern_io::ConnectionArena> arena_;
     std::optional<TcpEndpoint> peer_endpoint_;

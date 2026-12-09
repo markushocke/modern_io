@@ -22,6 +22,18 @@ inline bool is_would_block(const std::error_code& ec) {
         || ec == errc::resource_unavailable_try_again;
 }
 
+// True when the registrar can attach a managed IoOperationState to the
+// registration. The reactor then mediates every resume through the
+// state's arming/armed/terminal protocol, closing the race where a
+// completion lands between registration and suspension and resumes a
+// frame that has not suspended yet.
+template<typename Registrar>
+inline constexpr bool kStatefulRegistrar = requires(
+    Registrar& r, int fd, std::coroutine_handle<> h,
+    std::shared_ptr<void> owner, std::shared_ptr<IoOperationState> state) {
+    { r.register_stateful(fd, h, owner, state) } -> std::same_as<IoRegistrationToken>;
+};
+
 // Heap-allocated awaiter implementation
 template<typename Ret, typename Op, typename Registrar>
 class GenericAwaiterImpl {
@@ -38,6 +50,11 @@ class GenericAwaiterImpl {
     // deregister before returning false, or the reactor can later read the
     // destroyed frame's handle.
     IoRegistrationToken reg_token_{};
+    // Managed operation state for stateful registrars
+    // (kStatefulRegistrar<Registrar>). Held across suspension so
+    // await_resume()/retry() observe a terminal reason published by the
+    // reactor instead of racing on the descriptor.
+    std::shared_ptr<IoOperationState> state_;
 
     void deregister_if_possible() {
         if (reg_token_) {
@@ -95,29 +112,28 @@ public:
                     << " self_ptr=" << owner.get();
                 runtime_debug_log(oss.str());
             }
-            reg_token_ = reg_(fd_, h, owner);
-
-            // **Immediately re-check** in case data arrived before epoll_ctl took effect.
-            // If op_ now returns a value, consume it and do NOT suspend.
-            auto r2 = op_(fd_);
-            if (r2) {
-                result_ = *r2;
-                ready_ = true;
-                // Not suspending: the registration must not outlive this
-                // frame, or the reactor can resume a destroyed coroutine.
-                deregister_if_possible();
-                return false; // do not suspend — we have the data already
-            }
-            auto ec2 = r2.error();
-            if (!is_would_block(ec2)) {
-                // terminal error on re-check
-                result_ = std::unexpected(ec2);
-                ready_ = true;
+            if constexpr (kStatefulRegistrar<Registrar>) {
+                // Managed registration: attach the IoOperationState so a
+                // completion landing between registration and suspension
+                // can never resume this frame directly. A completion that
+                // wins before arm() stores the reason without resuming;
+                // arm() then fails and we continue inline, with
+                // await_resume() observing the terminal reason via state_.
+                state_ = std::make_shared<IoOperationState>();
+                reg_token_ = reg_.register_stateful(fd_, h, owner, state_);
+                if (state_->arm())
+                    return true; // suspend; the reactor resumes via state_
+                // Completion already won the race: the reactor removed the
+                // waiter before publishing the reason, so this token is
+                // dead; deregister is a no-op safety net.
                 deregister_if_possible();
                 return false;
             }
 
-            // still would_block -> actually suspend and wait for event
+            // Legacy raw registrar without state support: register and
+            // suspend. The completion-vs-suspension race is inherent to
+            // this path; in-repo callers use the stateful reactor_registrar.
+            reg_token_ = reg_(fd_, h, owner);
             return true;
         }
 
@@ -125,6 +141,33 @@ public:
         result_ = std::unexpected(ec);
         ready_ = true;
         return false;
+    }
+
+    // Maps a terminal managed-state reason to its error. Returns false
+    // when there is no state or it is not terminal, in which case the
+    // caller consumes the descriptor directly. `closed` means the reactor
+    // closed the fd under us: report bad_file_descriptor without touching
+    // the (now invalid) descriptor.
+    bool resolve_terminal_state(std::expected<Ret,std::error_code>* out) noexcept {
+        if constexpr (!kStatefulRegistrar<Registrar>) {
+            return false;
+        } else {
+            if (!state_)
+                return false;
+            switch (state_->completion()) {
+                case IoCompletion::cancelled:
+                case IoCompletion::reactor_shutdown:
+                    *out = std::unexpected(std::make_error_code(std::errc::operation_canceled));
+                    return true;
+                case IoCompletion::closed:
+                    *out = std::unexpected(std::make_error_code(std::errc::bad_file_descriptor));
+                    return true;
+                case IoCompletion::ready:
+                case IoCompletion::pending:
+                    break;
+            }
+            return false;
+        }
     }
 
     std::expected<Ret,std::error_code> await_resume() noexcept {
@@ -136,11 +179,13 @@ public:
             if (runtime_debug_enabled()) {
                 std::ostringstream oss; oss << "[GenericAwaiterImpl] await_resume retry fd=" << fd_ << " self_ptr=" << owner.get(); runtime_debug_log(oss.str());
             }
-            auto r = op_(fd_);
-            if (r) {
-                result_ = *r;
-            } else {
-                result_ = std::unexpected(r.error());
+            if (!resolve_terminal_state(&result_)) {
+                auto r = op_(fd_);
+                if (r) {
+                    result_ = *r;
+                } else {
+                    result_ = std::unexpected(r.error());
+                }
             }
             ready_ = true;
         }
@@ -159,6 +204,12 @@ public:
 
         if (ready_) return;
 
+        // Drop any lingering registration/state so the retry starts from a
+        // clean frame: a live registration would later be resumed with
+        // `cancelled` and double-resume this frame.
+        deregister_if_possible();
+        state_.reset();
+
         auto r = op_(fd_);
         if (r) {
             result_ = *r;
@@ -168,7 +219,7 @@ public:
         }
 
         auto ec = r.error();
-    if (is_would_block(ec)) {
+        if (is_would_block(ec)) {
             if (runtime_debug_enabled()) {
                 std::ostringstream oss;
                 oss << "[GenericAwaiterImpl] retry register fd=" << fd_
@@ -176,14 +227,27 @@ public:
                     << " self_ptr=" << owner.get();
                 runtime_debug_log(oss.str());
             }
-            // The coroutine remains suspended after a would_block retry,
-            // so the registration may stay; track the token so a later
-            // terminal resolution can deregister it.
-            reg_token_ = reg_(fd_, h, owner);
-            return;
+            if constexpr (kStatefulRegistrar<Registrar>) {
+                state_ = std::make_shared<IoOperationState>();
+                reg_token_ = reg_.register_stateful(fd_, h, owner, state_);
+                if (state_->arm())
+                    return; // stay suspended; the reactor resumes via state_
+                // Completion won during arming: resolve inline below.
+                deregister_if_possible();
+            } else {
+                // Legacy raw registrar: the coroutine remains suspended
+                // after a would_block retry, so the registration may stay;
+                // track the token so a later terminal resolution can
+                // deregister it.
+                reg_token_ = reg_(fd_, h, owner);
+                return;
+            }
         }
 
-        result_ = std::unexpected(ec);
+        // Terminal error, or the arm race was lost: resolve once and resume.
+        if (!resolve_terminal_state(&result_)) {
+            result_ = std::unexpected(ec);
+        }
         ready_ = true;
         h.resume();
     }

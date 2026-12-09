@@ -162,7 +162,9 @@ ssize_t AsyncTcpSocket::low_level_write(const char* data, std::size_t n, std::er
     if (ret < 0) ec = map_tcp_errno(WSAGetLastError());
     return ret;
 #else
-    ssize_t ret = ::send(fd, data, n, 0);
+    // MSG_NOSIGNAL: a closed peer is an ordinary EPIPE error for callers,
+    // not a reason to terminate the process.
+    ssize_t ret = ::send(fd, data, n, MSG_NOSIGNAL);
     if (ret < 0) ec = map_tcp_errno(errno);
     return ret;
 #endif
@@ -328,7 +330,8 @@ managed_stream_op(
             n = ::send(fd, buf.data(), static_cast<int>(buf.size()), 0);
             if (n < 0) ec = map_tcp_errno(WSAGetLastError());
 #else
-            n = ::send(fd, buf.data(), buf.size(), 0);
+            // MSG_NOSIGNAL: see low_level_write(); EPIPE is returned as an error.
+            n = ::send(fd, buf.data(), buf.size(), MSG_NOSIGNAL);
             if (n < 0) ec = map_tcp_errno(errno);
 #endif
         } else {

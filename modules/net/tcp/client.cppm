@@ -223,7 +223,8 @@ export namespace modern::net {
       if (ret < 0 || ret != static_cast<int>(size))
         throw NetworkException("Send failed", WSAGetLastError());
 #else
-      ssize_t ret = ::write(fd_, data, size);
+      // MSG_NOSIGNAL: report a closed peer as NetworkException, not SIGPIPE.
+      ssize_t ret = ::send(fd_, data, size, MSG_NOSIGNAL);
       if (ret < 0 || static_cast<std::size_t>(ret) != size)
         throw net_io::NetworkException("Write failed", errno);
 #endif

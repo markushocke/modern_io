@@ -840,20 +840,30 @@ TEST(EventLoopTest, EpollAddFailureCompletesWaitersTerminally) {
     std::atomic<int> resumes{0};
     loop.start();
 
-    auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
-        auto result = co_await modern::net::wait_io(
-            loop, dir_fd, modern::net::IOEvent::Read, modern::inline_scheduler());
-        resumes.fetch_add(1, std::memory_order_relaxed);
-        co_return result;
-    };
+    // A stoppable token activates the callback attachment path that used to
+    // dereference the erased waiter record following epoll_ctl(ADD) failure.
+    // Exercise both single and combined interests, with a fresh registration.
+    for (auto interests : {modern::net::IOEvent::Read,
+                           modern::net::IOEvent::Read | modern::net::IOEvent::Write}) {
+        std::stop_source stop;
+        resumes.store(0, std::memory_order_relaxed);
+        auto operation = [&]() -> modern::task<std::expected<void, std::error_code>> {
+            auto result = co_await modern::net::wait_io(
+                loop, dir_fd, interests, modern::inline_scheduler(), stop.get_token());
+            resumes.fetch_add(1, std::memory_order_relaxed);
+            co_return result;
+        };
 
-    auto pending = operation();
-    auto result = pending.get();
-    ASSERT_FALSE(result);
-    EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
-    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+        auto pending = operation();
+        auto result = pending.get();
+        ASSERT_FALSE(result);
+        EXPECT_EQ(result.error(), std::make_error_code(std::errc::bad_file_descriptor));
+        stop.request_stop();
+        EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
+    }
 
     loop.stop();
+    EXPECT_EQ(resumes.load(std::memory_order_relaxed), 1);
     close(dir_fd);
 }
 

@@ -311,13 +311,6 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
         };
         if (want_read) insert(false);
         if (want_write) insert(true);
-#ifndef _WIN32
-        uint32_t add_flags = 0;
-        if (want_read) add_flags |= EPOLLIN;
-        if (want_write) add_flags |= EPOLLOUT;
-        if (add_flags != 0)
-            update_epoll_locked(fd, add_flags, lock);
-#endif
         // The stop callback is constructed and attached INSIDE the same
         // mtx_ hold, strictly AFTER the waiters are visible. If stop was
         // requested before or during this window, the std::stop_callback
@@ -338,6 +331,18 @@ IoRegistrationToken EventLoop::register_io(const IoRegistration& registration) {
             if (inserted_write)
                 waiters.writers.back().cancellation_callback = callback;
         }
+
+        // epoll_ctl failure erases the entire waiter record and temporarily
+        // releases mtx_ to publish terminal completion. It must be the last
+        // operation on this record; neither waiters nor its queues may be
+        // accessed afterwards. Attach the stop callback before arming.
+#ifndef _WIN32
+        uint32_t add_flags = 0;
+        if (want_read) add_flags |= EPOLLIN;
+        if (want_write) add_flags |= EPOLLOUT;
+        if (add_flags != 0)
+            update_epoll_locked(fd, add_flags, lock);
+#endif
     }
     wake();
     return token;

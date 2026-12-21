@@ -221,7 +221,7 @@ export namespace modern::net {
 #if defined(_WIN32)
       int ret = ::send(fd_, data, static_cast<int>(size), 0);
       if (ret < 0 || ret != static_cast<int>(size))
-        throw NetworkException("Send failed", WSAGetLastError());
+        throw net_io::NetworkException("Send failed", WSAGetLastError());
 #else
       // MSG_NOSIGNAL: report a closed peer as NetworkException, not SIGPIPE.
       ssize_t ret = ::send(fd_, data, size, MSG_NOSIGNAL);

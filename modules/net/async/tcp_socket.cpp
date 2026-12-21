@@ -16,6 +16,7 @@ module;
   #include <errno.h>
   #include <fcntl.h>
   #include <sys/socket.h>
+  #include <netinet/in.h>
 #endif
 
 #include "tcp_descriptor_state.h"
